@@ -94,6 +94,8 @@ class UniversalAgent:
         self.recent_lines: deque[str] = deque(maxlen=12)
         self.screen_sig = b""
         self.static_ticks = 0
+        self.entry: str | None = None  # how we entered the current map ("warp:0.1", "conn:0.12")
+        self.visit_links: dict[tuple[str, Any], bool] = {}
         self.question: dict[str, Any] | None = None
         self.questions_seen: dict[str, int] = {}
         self.learn_ctx: dict[str, Any] | None = None
@@ -233,8 +235,9 @@ class UniversalAgent:
         if new_items:
             self.gain("item", len(new_items), snap, f"Objeto nuevo: {', '.join(self.ad.item_name(i) for i in new_items)}")
             picked = self.completed is not None and self.completed[0] == "item" and self.tick - self.completed[1] < 30
-            if not picked and snap.mode != "battle":
-                self.start_return_mode(snap, new_items)
+            quest = [i for i in new_items if self.ad.is_key_item(i)]
+            if quest and not picked and snap.mode != "battle":
+                self.start_return_mode(snap, quest)
         if snap.badges > prev.badges:
             self.gain("badge", snap.badges - prev.badges, snap, f"MEDALLA obtenida (total {snap.badges})")
         for old, new in zip(prev.party, snap.party):
@@ -296,12 +299,12 @@ class UniversalAgent:
         first = memory.visits == 0
         memory.visits += 1
         walk = self.last_walk
+        transition: tuple[Any, ...] | None = None
         if walk is not None and walk[3] == self.tick - 1 and walk[0] == prev.map:
             old_info = self.world.maps[prev.map]
             (px, py), direction = walk[1], walk[2]
             dx, dy = DELTAS[direction]
             nx, ny = px + dx, py + dy
-            transition: tuple[Any, ...] | None = None
             if not (0 <= nx < old_info.width and 0 <= ny < old_info.height) and direction in old_info.connections:
                 self.world.record_connection(prev.map, direction, snap.map, (snap.x, snap.y), (px, py))
                 transition = ("conn", prev.map, direction)
@@ -313,6 +316,8 @@ class UniversalAgent:
                     transition = ("warp", prev.map, cell)
             if transition is not None:
                 self.note_transition(transition, prev.map, snap.map)
+        self.entry = f"{transition[0]}:{prev.map[0]}.{prev.map[1]}" if transition is not None else None
+        self.visit_links = {}
         self.stats["maps"] = len(self.world.visited_maps)
         # Travel plan: a multi-map trip keeps its destination across intermediate maps (hysteresis),
         # otherwise every map re-decides from scratch and the agent oscillates on the border.
@@ -322,6 +327,7 @@ class UniversalAgent:
                 self.plan = {"dest": self.target.key[1], "since": self.tick}
         if self.plan is not None and (self.plan["dest"] == snap.map or self.tick - self.plan["since"] > PLAN_TICKS):
             self.plan = None
+        why = self.goal
         self.came_from = (prev.map, self.tick)
         self.target = None
         self.settle_until = self.tick + 3
@@ -330,7 +336,7 @@ class UniversalAgent:
         if first:
             self.gain("new_map", 1, snap, f"Nuevo mapa: {name}")
         else:
-            self.log(f"Entra a {name}")
+            self.log(f"Entra a {name} ({why[:60]})")
 
     def note_transition(self, transition: tuple[Any, ...], src: MapKey, dest: MapKey) -> None:
         """Map-level cycle detection: A->B->A->B... with no progress means both exits are a trap."""
@@ -514,6 +520,16 @@ class UniversalAgent:
             self.ad.press("A", 3, 10)
         else:
             self.ad.press("B", 3, 10)
+            talk = self.last_talk
+            if talk is not None and talk.get("npc") is not None and self.tick - talk["tick"] < 200:
+                # Declined an offer: the look-alike objects next to it (the other starter balls)
+                # are the alternatives, talk to them again even without story progress.
+                memory = self.world.mem(talk["map"])
+                sprite = memory.npcs.get(talk["npc"], (0, 0, -1, False))[2]
+                for index, data in memory.npcs.items():
+                    if index != talk["npc"] and data[2] == sprite:
+                        memory.talked.pop(index, None)
+                        self.tabu.pop(("npc", talk["map"], index), None)
         for _ in range(12):  # wait until the menu is gone so one question gets one answer
             current = self.ad.screen().menu
             if current is None or current.options != menu.options:
@@ -850,6 +866,10 @@ class UniversalAgent:
             self.battle["choice"] = f"{choice.kind}:{choice.index}"
             self.battle["reason"] = choice.reason
             self.battle["scores"] = dict(getattr(choice, "scores", {}) or {})
+            if self.battle.get("kind") == "trainer" and snap.battle is not None and snap.battle.me and snap.battle.enemy:
+                me, foe = snap.battle.me, snap.battle.enemy
+                self.log(f"  turno {self.battle['turns']}: {me.name} nv{me.level} {me.hp_fraction:.0%} vs "
+                         f"{foe.name} nv{foe.level} {foe.hp_fraction:.0%} -> {choice.kind}:{choice.index} ({choice.reason[:70]})")
         meaning = {"move": "fight", "switch": "pokemon", "run": "run", "item": "bag"}.get(choice.kind, "fight")
         labels = {self.kb.menu_meaning(o): i for i, o in enumerate(menu.options) if self.kb.menu_meaning(o)}
         if meaning == "run" and self.battle is not None:
@@ -1132,11 +1152,17 @@ class UniversalAgent:
                                       goals=dict(stands), interact=True, npc=npc.index))
         for (wx, wy), dest in memory.warps.items():
             used = (wx, wy) in memory.warps_used
+            if dest is not None and not used:
+                # The door we arrived through leads back where we came from: nothing to discover.
+                arrived = memory.arrivals.get(f"warp:{dest[0]}.{dest[1]}")
+                used = arrived is not None and abs(arrived[0] - wx) + abs(arrived[1] - wy) <= 1
             if used:
                 continue
             unvisited = dest is None or self.world.mem(dest).visits == 0
             kind = "new_map" if unvisited else "exit"
-            value = kb.target_value("new_map") if unvisited else 0.08
+            # An untried door into a known map can still open an unseen part of it (Gen 1 Route 2 is
+            # split in two by Viridian Forest): worth a look, though less than a brand new map.
+            value = kb.target_value("new_map") * (1.0 if unvisited else 0.35)
             out.append(Target(key=("warp", info.key, (wx, wy)), kind=kind,
                               value=value * (0.3 if heal_mode or errand else 1),
                               goals={(wx, wy): None}))
@@ -1230,14 +1256,40 @@ class UniversalAgent:
             best = max(best, kb.target_value("coverage"))
         return best
 
+    @staticmethod
+    def frontier_factor(rank: int | None, count: int) -> float:
+        """Depth-first bias: pending work in recently discovered maps is worth more than in old ones.
+
+        The story moves forward, so the newest region (rank count-1, or a map never entered) gets x2
+        and the first maps of the game x0.4. Without it, cheap leftovers near the start (a locked
+        door, an optional dead end) keep pulling the agent back across the whole map graph."""
+        if rank is None or count <= 1:
+            return 2.0
+        return 0.4 + 1.6 * rank / (count - 1)
+
     def remote_target(self, snap: Snapshot, info: MapInfo, dist: dict[Cell, int]
                       ) -> tuple[float, Target, Cell] | None:
-        routes = self.world.route(info.key)
+        entry: str | None = getattr(self, "entry", None)
+        routes = self.world.route(info.key, entry=entry)
+        if not hasattr(self, "visit_links"):
+            self.visit_links = {}
+        settled = self.came_from is not None and self.tick - self.came_from[1] > 30
         hurt = self.need_heal(snap)
         heal_mode = hurt and bool(self.heal_spots)
         probe = hurt and not self.heal_spots and any(m.counter_npcs for m in self.world.maps.values())
         train = self.train_level > 0 and not probe
         best: tuple[float, Target, Cell] | None = None
+        back_via = None  # first hop of the way back to the map we just came from
+        if self.came_from is not None and self.came_from[0] in routes and self.tick - self.came_from[1] < BACKTRACK_TICKS:
+            back_via = routes[self.came_from[0]][1]
+        order: dict[MapKey, int] = {k: i for i, k in enumerate(self.world.visited_maps)}
+        for known, memory in list(self.world.maps.items()):
+            if known in order:
+                continue  # never entered: as recent as the newest visited map that leads to it
+            parents = [order[k] for k, m in self.world.maps.items() if k in order
+                       and (known in m.warps.values() or known in m.connections.values())]
+            if parents:
+                order[known] = max(parents)
         for key, (cost, via) in routes.items():
             if key == info.key or via is None or self.is_tabu(("route", key)):
                 continue
@@ -1252,15 +1304,26 @@ class UniversalAgent:
             else:
                 goals = {c: data for c in self.world.crossing_goals(info, data)}
             reach = [(dist[c], c) for c in goals if c in dist]
+            hop = (kind, data)
+            if reach and not self.visit_links.get(hop):
+                self.world.note_link(info.key, entry, hop, True)
+                self.visit_links[hop] = True
+            elif not reach and hop not in self.visit_links and settled:
+                self.world.note_link(info.key, entry, hop, False)  # once per visit: NPCs move away
+                self.visit_links[hop] = False
+                if self.world.link_blocked(info.key, entry, hop):
+                    self.log(f"{self.ad.map_name(info.key)}: salida {hop[0]} {hop[1]} inalcanzable desde esta entrada")
             if not reach:
                 continue
             d, goal = min(reach)
             score = 0.6 * value / (1.0 + (d + cost) / 30.0)  # finish the local frontier first
+            if not heal_mode:
+                score *= self.frontier_factor(order.get(key), len(self.world.visited_maps))
             if self.return_mode is not None and key in self.return_mode["targets"]:
                 score *= self.return_boost(key)  # a quest item is waiting to be delivered there
             if self.plan is not None and key == self.plan["dest"]:
                 score *= PLAN_BONUS  # keep going where we were already heading
-            if (self.came_from is not None and key == self.came_from[0] and self.tick - self.came_from[1] < BACKTRACK_TICKS
+            if (back_via is not None and via == back_via and (self.plan is None or key != self.plan["dest"])
                     and not heal_mode and not (self.return_mode is not None and key in self.return_mode["targets"])):
                 score *= BACKTRACK_FACTOR  # we just left that map for a reason: finish this one first
             if best is None or score > best[0]:

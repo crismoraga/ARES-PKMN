@@ -141,8 +141,13 @@ class Pokemon:
 
 def parse(plain: bytes) -> Pokemon:
     """Parse a canonical plain struct (output of :func:`decrypt`)."""
-    u16 = lambda off: int.from_bytes(plain[off:off + 2], "little")  # noqa: E731
-    u32 = lambda off: int.from_bytes(plain[off:off + 4], "little")  # noqa: E731
+
+    def u16(off: int) -> int:
+        return int.from_bytes(plain[off:off + 2], "little")
+
+    def u32(off: int) -> int:
+        return int.from_bytes(plain[off:off + 4], "little")
+
     iv_word = u32(0x38)
     ivs = tuple((iv_word >> (5 * i)) & 0x1F for i in range(6))
     kwargs: dict[str, object] = {}

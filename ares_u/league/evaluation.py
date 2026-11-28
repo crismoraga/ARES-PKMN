@@ -190,3 +190,47 @@ def win_rate_table(names: Sequence[str], score: Sequence[Sequence[float]]) -> li
 
 def finite(value: float) -> float | None:
     return None if not math.isfinite(value) else value
+
+
+# ----------------------------------------------------------------------------- test statistics
+def mean_ci(values: Array, z: float = 1.96) -> dict[str, float]:
+    """Mean and normal 95% CI of per-team-pair means (the two seats of a team pair are not independent)."""
+    pairs = pair_means(values) if values.shape[0] >= 2 else values
+    n = int(pairs.shape[0])
+    mean = float(pairs.mean()) if n else float("nan")
+    half = float(z * pairs.std(ddof=1) / math.sqrt(n)) if n > 1 else float("nan")
+    return {"mean": mean, "ci_low": mean - half, "ci_high": mean + half, "n_battles": int(values.shape[0]),
+            "n_pairs": n}
+
+
+def score_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    values = scores(records)
+    wins = sum(1 for record in records if float(record["outcome"]) > 0)
+    losses = sum(1 for record in records if float(record["outcome"]) < 0)
+    turns = [float(record["turns"]) for record in records]
+    return {**mean_ci(values), "wins": wins, "losses": losses, "draws": len(records) - wins - losses,
+            "mean_turns": float(np.mean(turns)) if turns else float("nan")}
+
+
+def paired_difference(first: Sequence[Mapping[str, Any]], second: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """``first`` minus ``second`` on the *same* battles (matched by index), CI over team pairs."""
+    by_index = {int(record["index"]): record for record in second}
+    matched = [record for record in first if int(record["index"]) in by_index]
+    if len(matched) != len(first):
+        raise ValueError("paired comparison needs the same battle indices")
+    a = scores(matched)
+    b = scores([by_index[int(record["index"])] for record in matched])
+    return {**mean_ci(a - b), "first": float(a.mean()), "second": float(b.mean())}
+
+
+def pooled(differences: Sequence[Array]) -> dict[str, float]:
+    return mean_ci(np.concatenate([np.asarray(d, dtype=np.float64) for d in differences]))
+
+
+def difference_values(first: Sequence[Mapping[str, Any]], second: Sequence[Mapping[str, Any]]) -> Array:
+    """Per-battle score differences ``first - second`` in index order (same indices required)."""
+    a = sorted(first, key=lambda record: int(record["index"]))
+    b = sorted(second, key=lambda record: int(record["index"]))
+    if [int(r["index"]) for r in a] != [int(r["index"]) for r in b]:
+        raise ValueError("paired comparison needs the same battle indices")
+    return np.asarray(scores(a) - scores(b), dtype=np.float64)

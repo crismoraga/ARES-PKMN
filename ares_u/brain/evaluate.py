@@ -229,6 +229,24 @@ def report(args: argparse.Namespace) -> Path:
                          f"{row['lost']} | {row['caught']} | {row['faints']} | {row['hp_lost_mean']} | "
                          f"{row['hp_lost_frac_mean']} | {row['trainer_hp_lost_frac_mean']} | "
                          f"{row['learned_decisions']}/{row['decisions']} | {row['fallbacks']} |")
+    for path in sorted((OUT.parent / "game_check").glob("paired_summary*.json")):
+        paired = json.loads(path.read_text(encoding="utf-8"))
+        extra += ["", f"## In-game paired comparison: {path.stem} (same battle start, brain vs heuristic)", "",
+                  f"Files: {', '.join(paired.get('files', [])) or 'all *_paired_*.json'}. Unique battle starts "
+                  f"{paired['unique_battles']}, brain decided >= 1 turn in {paired['brain_decided']}, deferred to the "
+                  f"heuristic throughout (captures, story escapes) {paired['deferred_only']}, invalid (arm rewound or "
+                  f"unfinished) {len(paired.get('invalid', []))}. Score per battle = 1 (not lost) + fraction of party HP "
+                  "kept; difference learned - heuristic, 95% bootstrap CI.", "",
+                  "| subset | n | score diff | 95% CI | HP saved frac | 95% CI | learned better | heuristic better | "
+                  "ties | losses L/H | turns L/H |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+        for key in ("all", "trainer", "wild", "firered", "emerald"):
+            row = paired.get(key)
+            if not row or not row["n"]:
+                continue
+            extra.append(f"| {key} | {row['n']} | {row['score_diff']:+.4f} | [{row['ci95'][0]:+.3f}, {row['ci95'][1]:+.3f}] | "
+                         f"{row['hp_saved_frac']:+.4f} | [{row['hp_saved_ci95'][0]:+.3f}, {row['hp_saved_ci95'][1]:+.3f}] | "
+                         f"{row['learned_better']} | {row['heuristic_better']} | {row['ties']} | "
+                         f"{row['learned_losses']}/{row['heuristic_losses']} | {row['turns_learned']}/{row['turns_heuristic']} |")
     notes = OUT.parent / "conclusions.md"  # hand-written reading of the numbers above
     if notes.is_file():
         extra += ["", notes.read_text(encoding="utf-8").rstrip()]

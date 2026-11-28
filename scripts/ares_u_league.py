@@ -25,9 +25,10 @@ import numpy as np
 
 from ares_u.battle.rollout import WorkerPool
 from ares_u.league.archetypes import ARCHETYPES
-from ares_u.league.evaluation import (DIVERSITY_OFFSET, SELECTION_OFFSET, analyse, crossplay, describe_specs, duel,
-                                      probe_tasks, scores, win_rate_table)
-from ares_u.league.registry import NEURAL, describe, rival_spec
+from ares_u.league.evaluation import (DIVERSITY_OFFSET, EXPLOITER_OFFSET, LEAGUE_OFFSET, SELECTION_OFFSET, TEST_OFFSET,
+                                      analyse, behaviour_profiles, crossplay, describe_specs, difference_values, duel,
+                                      mean_ci, paired_difference, probe_tasks, score_summary, scores, win_rate_table)
+from ares_u.league.registry import NEURAL, describe, neural_spec, rival_spec
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "artifacts" / "ares_u" / "league"
@@ -36,6 +37,11 @@ SPLITS = ("gen1_train", "gen2", "gen3")
 E1_PPO = tuple(f"e1_ppo_s{seed}" for seed in range(5))
 ALL_ARCHETYPES = tuple(ARCHETYPES)  # greedy, stall, setup, pivot, gambler, disruptor, nash, prior, random
 DIVERSITY_RIVALS = (*ALL_ARCHETYPES, "lookahead", *NEURAL)
+HELD_OUT = ("lookahead", "nash")  # pre-registered: never in the training league, never used for selection
+TRAIN_ARCHETYPES = tuple(name for name in ALL_ARCHETYPES if name not in HELD_OUT)
+TRAIN_NEURAL = tuple(NEURAL)        # E1 PPO seeds 0-4, BC, BC->PPO, PPO-with-IDs, DQN (frozen)
+CHAMPION_OFFSET = LEAGUE_OFFSET + 4_000_000  # champion-checkpoint selection battles (not the E1 seed choice's)
+TEST_RIVALS = (*ALL_ARCHETYPES, "lookahead")
 
 
 def read_json(path: Path) -> Any:
@@ -157,30 +163,349 @@ def diversity_markdown(result: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ----------------------------------------------------------------------------- protocol
+def protocol(args: argparse.Namespace) -> dict[str, Any]:
+    """Pre-registered design (written once, before training; later stages read it, never rewrite it)."""
+    path = OUT / "protocol.json"
+    if path.exists():
+        return dict(read_json(path))
+    data = {
+        "written": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "start_checkpoint": "best E1 PPO seed on SELECTION_OFFSET battles vs Greedy (selection.json)",
+        "training_members": [*TRAIN_ARCHETYPES, *TRAIN_NEURAL],
+        "plus_during_training": "self-play share, frozen main snapshots (main@itK), main exploiters (exploiterK)",
+        "held_out": list(HELD_OUT),
+        "held_out_reason": "lookahead = full-information Monte-Carlo planner (strongest rival, ~1.5 s/battle); "
+                           "nash = maximin game-theory archetype (~0.35 s/battle, too slow for rollouts). "
+                           "Neither is ever a training opponent nor part of the champion selection score.",
+        "pfsp": "f(p) = (1 - p)^2 + 0.02 over members, p = decayed win rate of main vs member; self share 0.2",
+        "training_teams": "Gen1 training team sampler only (gen2/gen3 test splits = transfer)",
+        "champion_selection": {"offset": CHAMPION_OFFSET, "battles": args.champion_battles,
+                               "score": "mean of [vs greedy gen1_train, gen2, gen3; head-to-head vs E1 start "
+                                        "(gen1_train); mean vs training archetypes (gen1_train)]",
+                               "candidates": "start checkpoint, every saved league checkpoint, final"},
+        "test": {"offset": TEST_OFFSET, "battles_per_split": args.test_battles,
+                 "greedy": "champion and E1 on the same battles of gen1_train/gen2/gen3; paired difference, "
+                           "95% CI over team pairs (2 seats each), pooled over the three splits",
+                 "archetypes": f"every archetype incl. held-out, gen1_train ({args.test_battles} battles; "
+                               f"lookahead {args.test_lookahead})",
+                 "head_to_head": "champion vs E1 start on the three splits"},
+        "criterion": {"champion_beats_e1": "pooled paired difference vs Greedy has CI95 low > 0 AND pooled "
+                                           "head-to-head score vs E1 has CI95 low > 0.5"},
+    }
+    write_json(path, data)
+    return data
+
+
+# ----------------------------------------------------------------------------- train
+def publish_league(status: dict[str, Any]) -> None:
+    try:
+        from core.live_status import publish
+
+        publish("league", status)
+    except Exception as error:  # the dashboard must never break training
+        log(f"live publish failed: {error}")
+
+
+def train(pool: WorkerPool, args: argparse.Namespace) -> Path:
+    from ares_u.battle.ppo import load_weights
+    from ares_u.league.trainer import LeagueConfig, train_league
+
+    folder = OUT / "train"
+    final = folder / "final.pt"
+    if final.exists():
+        return final
+    protocol(args)
+    chosen = select(pool, args)
+    _, init_weights, _ = load_weights(Path(chosen["checkpoint"]))
+    members = {name: rival_spec(name) for name in (*TRAIN_ARCHETYPES, *TRAIN_NEURAL)}
+    config = LeagueConfig(total_steps=args.steps, steps_per_iter=args.steps_per_iter, members=tuple(members),
+                          init=str(chosen["checkpoint"]), exploiter_steps=args.exploiter_steps,
+                          exploiter_every=args.exploiter_every, device=args.device)
+
+    def exploiter_check(exploiter: Any, frozen: Any) -> float:
+        records = duel(pool, neural_spec("exploiter", exploiter), neural_spec("frozen", frozen), "gen1_train",
+                       args.exploiter_battles, EXPLOITER_OFFSET)
+        return float(scores(records).mean())
+
+    log(f"train: {args.steps:,} steps from {chosen['best']} with {len(members)} members")
+    return train_league(config, folder, pool, init_weights, members, exploiter_check, publish_league)
+
+
+# ----------------------------------------------------------------------------- champion selection
+def champion(pool: WorkerPool, args: argparse.Namespace) -> dict[str, Any]:
+    import shutil
+
+    from ares_u.battle.ppo import load_weights
+
+    path = OUT / "champion_selection.json"
+    if path.exists():
+        return dict(read_json(path))
+    chosen = select(pool, args)
+    start = Path(chosen["checkpoint"])
+    folder = OUT / "train"
+    candidates = [start, *sorted((folder / "checkpoints").glob("it*.pt"))]
+    if (folder / "final.pt").exists():
+        candidates.append(folder / "final.pt")
+    _, start_weights, _ = load_weights(start)
+    e1 = neural_spec("e1_start", start_weights)
+    greedy = rival_spec("greedy")
+    archetypes = {name: rival_spec(name) for name in TRAIN_ARCHETYPES if name != "greedy"}
+    n = args.champion_battles
+    table: dict[str, Any] = {}
+    for candidate in candidates:
+        _, weights, _ = load_weights(candidate)
+        spec = neural_spec("candidate", weights)
+        parts: dict[str, Any] = {f"greedy_{split}": float(scores(duel(pool, spec, greedy, split, n,
+                                                                       CHAMPION_OFFSET)).mean())
+                                 for split in SPLITS}
+        parts["h2h_e1"] = float(scores(duel(pool, spec, e1, "gen1_train", n, CHAMPION_OFFSET)).mean())
+        arch = {name: float(scores(duel(pool, spec, rival, "gen1_train", n // 2, CHAMPION_OFFSET)).mean())
+                for name, rival in archetypes.items()}
+        parts["archetypes"] = float(np.mean([parts["greedy_gen1_train"], *arch.values()]))
+        parts["score"] = float(np.mean([parts[f"greedy_{s}"] for s in SPLITS] + [parts["h2h_e1"],
+                                                                                 parts["archetypes"]]))
+        key = "start" if candidate == start else candidate.stem
+        table[key] = {"path": str(candidate), **parts, "per_archetype": arch}
+        log(f"champion candidate {key}: score {parts['score']:.4f} h2h {parts['h2h_e1']:.3f}")
+    best = max(table, key=lambda key: float(table[key]["score"]))
+    shutil.copyfile(table[best]["path"], OUT / "champion.pt")
+    result = {"offset": CHAMPION_OFFSET, "battles": n, "candidates": table, "best": best,
+              "champion": str(OUT / "champion.pt"), "champion_is_start": best == "start"}
+    write_json(path, result)
+    return result
+
+
+# ----------------------------------------------------------------------------- test evaluation
+def evaluate(pool: WorkerPool, args: argparse.Namespace) -> dict[str, Any]:
+    from ares_u.battle.ppo import load_weights
+
+    folder = OUT / "test"
+    done = folder / "test.json"
+    if done.exists():
+        return dict(read_json(done))
+    chosen = select(pool, args)
+    pick = champion(pool, args)
+    _, champ_w, _ = load_weights(OUT / "champion.pt")
+    _, e1_w, _ = load_weights(Path(chosen["checkpoint"]))
+    agents = {"champion": neural_spec("champion", champ_w), "e1": neural_spec("e1", e1_w)}
+
+    def records(agent: str, rival: str, split: str, count: int) -> list[dict[str, Any]]:
+        path = folder / "records" / f"{agent}__{rival}__{split}__{count}.json"
+        if path.exists():
+            return list(read_json(path))
+        opponent = agents["e1"] if rival == "e1" else rival_spec(rival)
+        started = time.perf_counter()
+        found = duel(pool, agents[agent], opponent, split, count, TEST_OFFSET)
+        write_json(path, found)
+        log(f"test {path.stem}: {float(scores(found).mean()):.4f} ({time.perf_counter() - started:.0f}s)")
+        return found
+
+    n = args.test_battles
+    result: dict[str, Any] = {"battles_per_split": n, "offset": TEST_OFFSET, "champion_selection": pick["best"],
+                              "champion_is_start": pick["champion_is_start"], "greedy": {}, "archetypes": {},
+                              "head_to_head": {}}
+    diffs = []
+    for split in SPLITS:
+        champ, base = records("champion", "greedy", split, n), records("e1", "greedy", split, n)
+        result["greedy"][split] = {"champion": score_summary(champ), "e1": score_summary(base),
+                                   "difference": paired_difference(champ, base)}
+        diffs.append(difference_values(champ, base))
+    result["greedy"]["pooled_difference"] = mean_ci(np.concatenate(diffs))
+    arch_diffs: list[float] = []
+    profiles: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for rival in TEST_RIVALS:
+        count = args.test_lookahead if rival == "lookahead" else n
+        champ, base = records("champion", rival, "gen1_train", count), records("e1", rival, "gen1_train", count)
+        result["archetypes"][rival] = {"held_out": rival in HELD_OUT, "champion": score_summary(champ),
+                                       "e1": score_summary(base), "difference": paired_difference(champ, base)}
+        arch_diffs.append(float(scores(champ).mean() - scores(base).mean()))
+        for agent, found in (("champion", champ), ("e1", base)):
+            profiles.setdefault(agent, {})[f"{agent}|{rival}"] = found
+    result["archetypes_mean_difference"] = float(np.mean(arch_diffs))
+    held = [result["archetypes"][name]["difference"]["mean"] for name in HELD_OUT]
+    result["held_out_mean_difference"] = float(np.mean(held))
+    h2h = []
+    for split in SPLITS:
+        found = records("champion", "e1", split, n)
+        result["head_to_head"][split] = score_summary(found)
+        h2h.append(scores(found))
+    result["head_to_head"]["pooled"] = mean_ci(np.concatenate(h2h))
+    pooled = result["greedy"]["pooled_difference"]
+    result["champion_beats_e1"] = bool(pooled["ci_low"] > 0 and result["head_to_head"]["pooled"]["ci_low"] > 0.5)
+    result["behaviour"] = {agent: behaviour_profiles([agent], pairs)[agent]["rates"]
+                           for agent, pairs in profiles.items()}
+    write_json(done, result)
+    return result
+
+
+# ----------------------------------------------------------------------------- report
+def _ci(item: dict[str, Any]) -> str:
+    return f"{item['mean']:+.4f} [{item['ci_low']:+.4f}, {item['ci_high']:+.4f}]"
+
+
+def _rate(item: dict[str, Any]) -> str:
+    return f"{item['mean']:.4f} [{item['ci_low']:.4f}, {item['ci_high']:.4f}]"
+
+
+def report(pool: WorkerPool, args: argparse.Namespace) -> dict[str, Any]:
+    test = evaluate(pool, args)
+    chosen = select(pool, args)
+    pick = champion(pool, args)
+    plan = protocol(args)
+    league_path = OUT / "train" / "league.json"
+    league = read_json(league_path) if league_path.exists() else {}
+    diversity_path = OUT / "diversity" / "diversity.json"
+    diversity_data = read_json(diversity_path) if diversity_path.exists() else {}
+    beats = bool(test["champion_beats_e1"])
+    data = {
+        "champion_beats_e1": beats,
+        "criterion": {"rule": plan["criterion"]["champion_beats_e1"], "met": beats,
+                      "greedy_pooled_difference": test["greedy"]["pooled_difference"],
+                      "head_to_head_pooled": test["head_to_head"]["pooled"]},
+        "champion": str(OUT / "champion.pt"), "champion_checkpoint": pick["best"],
+        "champion_is_start": pick["champion_is_start"], "e1_start": chosen["checkpoint"],
+        "held_out": list(HELD_OUT), "test": test,
+        "training": {key: league.get(key) for key in ("steps", "iterations", "wall", "exploiters", "win_rate")},
+        "champion_selection": {key: {k: v for k, v in value.items() if k != "per_archetype"}
+                               for key, value in pick["candidates"].items()},
+        "diversity": {key: diversity_data.get(key) for key in ("ranking", "elo", "elo_ci", "cycles",
+                                                                "transitivity_violations")},
+    }
+    write_json(OUT / "report.json", data)
+    lines = ["# ARES league champion: test report", "",
+             f"**Verdict: the league champion {'BEATS' if beats else 'does NOT beat'} E1 PPO** "
+             f"(pre-registered rule: {plan['criterion']['champion_beats_e1']}).", "",
+             f"* Start: `{chosen['best']}` ({chosen['checkpoint']}); champion checkpoint chosen on validation "
+             f"battles: `{pick['best']}`" + (" (= the start: no league checkpoint was better)"
+                                              if pick["champion_is_start"] else ""),
+             f"* Training: {league.get('steps', 0):,} main steps, {league.get('iterations', 0)} iterations, "
+             f"{len(league.get('exploiters') or [])} exploiters, {float(league.get('wall') or 0) / 60:.0f} min",
+             f"* Held out of training and selection: {', '.join(HELD_OUT)}",
+             f"* Test battles: indices 0..{test['battles_per_split'] - 1} per split (never used before)", "",
+             *([] if beats else [
+                 "**Reading.** League fine-tuning left the E1 policy essentially where it was: every paired "
+                 "difference is within about one point of zero and the head-to-head is a coin flip. The "
+                 "exploiters (PPO copies trained only against a frozen main) could not find a weakness "
+                 "either (validation scores listed below), so E1 PPO is not easily exploitable by "
+                 "policy-gradient search at this budget; the remaining headroom (the full-information "
+                 "lookahead planner beats both) needs search at decision time, not more league steps. "
+                 "The battle brain therefore keeps E1 PPO.", ""]),
+             "## Versus Greedy, paired against E1 (same battles)", "",
+             "| split | champion | E1 | difference [95% CI] |", "|---|---|---|---|"]
+    for split in SPLITS:
+        row = test["greedy"][split]
+        lines.append(f"| {split} | {row['champion']['mean']:.4f} | {row['e1']['mean']:.4f} | "
+                     f"{_ci(row['difference'])} |")
+    lines += [f"| **pooled** | | | **{_ci(test['greedy']['pooled_difference'])}** |", "",
+              "## Head-to-head champion vs E1", "", "| split | champion score [95% CI] | W-L-D |", "|---|---|---|"]
+    for split in SPLITS:
+        row = test["head_to_head"][split]
+        lines.append(f"| {split} | {_rate(row)} | {row['wins']}-{row['losses']}-{row['draws']} |")
+    lines += [f"| **pooled** | **{_rate(test['head_to_head']['pooled'])}** | |", "",
+              "## Versus every archetype (gen1_train)", "",
+              "| rival | held out | champion | E1 | difference [95% CI] |", "|---|---|---|---|---|"]
+    for rival, row in test["archetypes"].items():
+        lines.append(f"| {rival} | {'yes' if row['held_out'] else ''} | {row['champion']['mean']:.4f} | "
+                     f"{row['e1']['mean']:.4f} | {_ci(row['difference'])} |")
+    lines += ["", f"Mean archetype difference {test['archetypes_mean_difference']:+.4f}; held-out mean "
+              f"{test['held_out_mean_difference']:+.4f}.", "", "## Exploiters", ""]
+    for item in league.get("exploiters") or []:
+        lines.append(f"* {item['name']} (after main iteration {item['at_iteration']}): validation score vs the "
+                     f"frozen main {item['validation_vs_frozen_main']:.3f}")
+    lines += ["", "## Champion selection (validation battles, offset "
+              f"{pick['offset']:,})", "", "| candidate | score | greedy g1 | g2 | g3 | h2h E1 | archetypes |",
+              "|---|---|---|---|---|---|---|"]
+    for key, row in pick["candidates"].items():
+        lines.append(f"| {key} | {row['score']:.4f} | {row['greedy_gen1_train']:.3f} | {row['greedy_gen2']:.3f} | "
+                     f"{row['greedy_gen3']:.3f} | {row['h2h_e1']:.3f} | {row['archetypes']:.3f} |")
+    behaviour = test.get("behaviour", {})
+    if behaviour:
+        keys = ("switch_rate", "status_rate", "setup_rate", "super_effective_rate", "mean_turns")
+        lines += ["", "## Behaviour (test battles vs all archetypes)", "", "| agent | " + " | ".join(keys) + " |",
+                  "|---" * (len(keys) + 1) + "|"]
+        for agent, rates in behaviour.items():
+            lines.append(f"| {agent} | " + " | ".join(f"{float(rates.get(k, float('nan'))):.3f}" for k in keys) + " |")
+    if diversity_data:
+        elo, ci = diversity_data["elo"], diversity_data["elo_ci"]
+        nearest = diversity_data["behaviour_distance"]["nearest"]
+        found = diversity_data["cycles"]
+        lines += ["", "## Rival diversity (validation round robin; full tables in `diversity/diversity.md`)", "",
+                  f"{len(diversity_data['names'])} rivals, {diversity_data['battles_per_pair']} battles per pair "
+                  f"(lookahead {diversity_data['lookahead_battles']}). Intransitive 3-cycles: {found['count']} "
+                  f"({found['significant_count']} significant); transitivity violations "
+                  f"{diversity_data['transitivity_violations']:.3f}.", "",
+                  "| rival | Elo [95% CI] | switch | status | setup | super-eff. | turns | nearest (z-dist) |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for name in diversity_data["ranking"]:
+            rates = diversity_data["behaviour"][name]
+            near = nearest.get(name, {})
+            lines.append(f"| {name} | {elo[name]:.0f} [{ci[name][0]:.0f}, {ci[name][1]:.0f}] | "
+                         f"{rates['switch_rate']:.3f} | {rates['status_rate']:.3f} | {rates['setup_rate']:.3f} | "
+                         f"{rates['super_effective_rate']:.3f} | {rates['mean_turns']:.1f} | "
+                         f"{near.get('neighbour', '-')} ({float(near.get('distance', float('nan'))):.2f}) |")
+    lines += ["", "The battle brain (`ares_u/brain/brain.py`) switches to `champion.pt` only when "
+              "`report.json` has `champion_beats_e1: true`."]
+    (OUT / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return data
+
+
 # ----------------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--select-battles", type=int, default=1000)
+    parser.add_argument("--champion-battles", type=int, default=1000)
+    parser.add_argument("--test-battles", type=int, default=2000)
+    parser.add_argument("--test-lookahead", type=int, default=1000)
     sub = parser.add_subparsers(dest="command", required=True)
-    sel = sub.add_parser("select")
-    sel.add_argument("--select-battles", type=int, default=1000)
+    sub.add_parser("select")
     div = sub.add_parser("diversity")
     div.add_argument("--battles", type=int, default=400)
     div.add_argument("--lookahead-battles", type=int, default=200)
     div.add_argument("--probe-battles", type=int, default=300)
     div.add_argument("--split", default="gen1_train")
     div.add_argument("--rivals", nargs="*")
+    sub.add_parser("protocol")
+    for name in ("train", "all"):
+        stage = sub.add_parser(name)
+        stage.add_argument("--steps", type=int, default=3_000_000)
+        stage.add_argument("--steps-per-iter", type=int, default=32_768)
+        stage.add_argument("--exploiter-steps", type=int, default=196_608)
+        stage.add_argument("--exploiter-every", type=int, default=24)
+        stage.add_argument("--exploiter-battles", type=int, default=400)
+        stage.add_argument("--device", default="dml")
+    sub.add_parser("champion")
+    sub.add_parser("evaluate")
+    sub.add_parser("report")
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    if args.command == "protocol":
+        print(json.dumps(protocol(args), indent=2))
+        return
     with WorkerPool(args.workers, HANDLER) as pool:
         if args.command == "select":
             print(json.dumps(select(pool, args), indent=2))
         elif args.command == "diversity":
             result = diversity(pool, args)
             print(json.dumps({"ranking": result["ranking"], "cycles": result["cycles"]["count"]}, indent=2))
+        elif args.command == "train":
+            print(train(pool, args))
+        elif args.command == "champion":
+            print(json.dumps({k: v for k, v in champion(pool, args).items() if k != "candidates"}, indent=2))
+        elif args.command == "evaluate":
+            print(json.dumps(evaluate(pool, args)["champion_beats_e1"]))
+        elif args.command == "report":
+            print(json.dumps(report(pool, args)["criterion"], indent=2))
+        elif args.command == "all":
+            protocol(args)
+            select(pool, args)
+            train(pool, args)
+            champion(pool, args)
+            print(json.dumps(report(pool, args)["criterion"], indent=2))
 
 
 if __name__ == "__main__":

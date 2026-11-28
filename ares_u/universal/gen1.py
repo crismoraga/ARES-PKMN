@@ -194,6 +194,13 @@ class Gen1Adapter(GameAdapter):
                 end = rom.index(0x50, cursor)
                 self.item_names[index] = self.parser.decode(rom[cursor:end])
                 cursor = end + 1
+        # Item prices: 3-byte BCD per item, MASTER BALL 0, ULTRA 1200, GREAT 600, POKE BALL 200.
+        self.item_prices: dict[int, int] = {}
+        prices_at = rom.find(bytes([0, 0, 0, 0, 0x12, 0, 0, 6, 0, 0, 2, 0]))
+        if prices_at >= 0:
+            for index in range(1, 98):
+                bcd = rom[prices_at + 3 * (index - 1):prices_at + 3 * index].hex()
+                self.item_prices[index] = int(bcd) if bcd.isdigit() else -1
         species_at = rom.find(bytes([0x91, 0x87, 0x98, 0x83, 0x8E, 0x8D, 0x50]))  # RHYDON@
         self.species_names: dict[int, str] = {}
         if species_at >= 0:
@@ -327,6 +334,11 @@ class Gen1Adapter(GameAdapter):
     # ------------------------------------------------------------------ localisation / milestones
     def item_name(self, item_id: int) -> str:
         return self.item_names.get(item_id, f"objeto {item_id}")
+
+    def is_key_item(self, item_id: int) -> bool:
+        # Unsellable (price 0) items are the quest / key items (OAK'S PARCEL, S.S. TICKET...).
+        price = self.item_prices.get(item_id)
+        return True if price is None else price == 0
 
     def type_words(self) -> dict[str, str]:
         return dict(TYPE_WORDS_ES)

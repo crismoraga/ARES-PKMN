@@ -174,6 +174,9 @@ class World:
     def __init__(self) -> None:
         self.maps: dict[MapKey, MapMemory] = {}
         self.tick = 0
+        # (map, entry, exit) -> [times reachable, times unreachable] from where we entered: maps
+        # split in disconnected parts (Gen 1 Route 2 around Viridian Forest) are learned this way.
+        self.links: dict[tuple[MapKey, str, tuple[str, Any]], list[int]] = {}
 
     def mem(self, key: MapKey) -> MapMemory:
         memory = self.maps.get(key)
@@ -240,23 +243,48 @@ class World:
             out.append((dest, ("conn", direction)))
         return out
 
-    def route(self, start: MapKey, hop_cost: float = 25.0) -> dict[MapKey, tuple[float, tuple[str, Any] | None]]:
-        """Dijkstra over maps: cost to reach every known map and the first transition to take."""
-        best: dict[MapKey, tuple[float, tuple[str, Any] | None]] = {start: (0.0, None)}
-        heap: list[tuple[float, int, MapKey, tuple[str, Any] | None]] = [(0.0, 0, start, None)]
+    def note_link(self, key: MapKey, entry: str | None, via: tuple[str, Any], reachable: bool) -> None:
+        """Record whether exit ``via`` of ``key`` could be reached after entering through ``entry``."""
+        if entry is None:
+            return
+        if not hasattr(self, "links"):
+            self.links = {}  # memory pickled before links existed
+        counts = self.links.setdefault((key, entry, via), [0, 0])
+        counts[0 if reachable else 1] += 1
+
+    def link_blocked(self, key: MapKey, entry: str | None, via: tuple[str, Any]) -> bool:
+        if entry is None:
+            return False
+        counts = getattr(self, "links", {}).get((key, entry, via))
+        return counts is not None and counts[0] == 0 and counts[1] >= 3
+
+    def route(self, start: MapKey, hop_cost: float = 25.0, entry: str | None = None
+              ) -> dict[MapKey, tuple[float, tuple[str, Any] | None]]:
+        """Dijkstra over (map, entry): cost to reach every known map and the first transition to take.
+
+        The state includes how a map was entered, so an exit never seen reachable from that entry
+        (a split map) is not used to plan through it."""
+        out: dict[MapKey, tuple[float, tuple[str, Any] | None]] = {start: (0.0, None)}
+        best: dict[tuple[MapKey, str | None], float] = {(start, entry): 0.0}
+        heap: list[tuple[float, int, MapKey, str | None, tuple[str, Any] | None]] = [(0.0, 0, start, entry, None)]
         counter = 0
         while heap:
-            cost, _, key, first = heapq.heappop(heap)
-            if cost > best.get(key, (float("inf"), None))[0]:
+            cost, _, key, ent, first = heapq.heappop(heap)
+            if cost > best.get((key, ent), float("inf")):
                 continue
             for dest, via in self.edges(key):
-                step = hop_cost if self.mem(dest).visits > 0 or dest not in self.maps else hop_cost
-                new_cost = cost + step
-                if new_cost < best.get(dest, (float("inf"), None))[0]:
+                if self.link_blocked(key, ent, via):
+                    continue
+                new_entry = f"{via[0]}:{key[0]}.{key[1]}"
+                new_cost = cost + hop_cost
+                hop = first if first is not None else via
+                if new_cost < best.get((dest, new_entry), float("inf")):
                     counter += 1
-                    best[dest] = (new_cost, first if first is not None else via)
-                    heapq.heappush(heap, (new_cost, counter, dest, first if first is not None else via))
-        return best
+                    best[(dest, new_entry)] = new_cost
+                    if new_cost < out.get(dest, (float("inf"), None))[0]:
+                        out[dest] = (new_cost, hop)
+                    heapq.heappush(heap, (new_cost, counter, dest, new_entry, hop))
+        return out
 
     def summary(self) -> dict[str, Any]:
         return {f"{key[0]}.{key[1]}": memory.to_json() for key, memory in self.maps.items() if memory.visits}

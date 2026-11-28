@@ -84,6 +84,24 @@ _SELF_KO_EFFECT = 7
 _DURABLE_CHECKPOINTS = frozenset({"milestone", "worker_start", "complete"})
 _ROUTE_COMMITMENT_FRAMES = 1800
 _TABU_FRAMES = 2400
+# gBattleTypeFlags bits of scripted wild encounters (pokefirered/pokeemerald constants/battle.h):
+# KYOGRE_GROUDON, LEGENDARY, REGI, GHOST (FR; EM two-opponents is trainer-only), WILD_SCRIPTED and
+# LEGENDARY_FRLG (FR; EM frontier bits never occur in wild battles).
+SCRIPTED_WILD_BATTLE_FLAGS = (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 18)
+
+
+def scripted_wild_battle(bridge: Any) -> bool:
+    """True when the current non-trainer battle is a story encounter (no optional escape)."""
+    try:
+        flags = int(bridge.read_u32(bridge.memory_map.battle_flags))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return not flags & 8 and bool(flags & SCRIPTED_WILD_BATTLE_FLAGS)
+
+
+def reentry_edge_used(edge: Any, position: tuple[int, int]) -> bool:
+    """A same-map section exit has been taken: the avatar stands on its arrival tile."""
+    return bool(edge.source == edge.destination and tuple(position) == tuple(edge.destination_xy))
 
 
 @dataclass
@@ -966,7 +984,8 @@ class AresAutonomousOrchestrator:
         self._refresh_roster(party)
         belief = self._ensure_belief(enemy)
         # ARES_BATTLE_BRAIN=learned (default, ares_u/brain/report.md) | heuristic. The brain defers
-        # (None) for doubles, wanted captures, story escapes, run/item; any error falls back below.
+        # (None) for wild doubles, double-battle replacements, wanted captures, story escapes, run/item
+        # (trainer doubles: per-slot move + target); any error falls back below.
         try:
             from ares_u.brain.gen3_adapter import brain_mode, learned_battle_decision  # lazy: optional brain
             learned = learned_battle_decision(self, party, features, me, enemy) if brain_mode() == "learned" else None
@@ -974,6 +993,24 @@ class AresAutonomousOrchestrator:
             learned, self.last_battle_choice = None, None
             self._record("battle_brain_fallback", error=f"{type(exc).__name__}: {exc}"[:300])
         if learned is not None:
+            # The brain does not see the bag: when it rates its best option a likely loss at <=50% HP,
+            # the heuristic's Potion test (heal only if it outpaces the foe's damage) may override it.
+            if (learned.estimated_risk >= 0.5 and int(me.hp) > 0 and int(me.hp) * 2 <= int(me.maxHP) and
+                    self.bridge.is_in_battle()[1]):
+                try:
+                    proof, retaliation = self._incoming_assessment(me, enemy)
+                    heal = self._healing_item_option(
+                        me, self._estimated_enemy_hp(enemy)[0], retaliation, self._outgoing_damage_estimates(me, enemy),
+                        self._effective_speed(int(me.speed), me) > self._effective_speed(belief.expected_stat("speed"), enemy),
+                        bool(features.forced_switch), proof)
+                except Exception:  # noqa: BLE001 - keep the brain's decision
+                    heal = None
+                if heal is not None:
+                    if isinstance(self.last_battle_choice, dict):
+                        self.last_battle_choice = {**self.last_battle_choice, "kind": "item", "choice": "curar",
+                                                   "reason": f"{heal[2].reason}; cerebro: duelo "
+                                                             f"{1 - learned.estimated_risk:.0%}"[:240]}
+                    return self._audit_decision(heal[2], me, enemy, len(features.switch_party_indices) + 4)
             return self._audit_decision(learned, me, enemy, len(features.switch_party_indices) + 4)
         self.last_battle_choice = None
         if int(me.hp) > 0:
@@ -1134,6 +1171,10 @@ class AresAutonomousOrchestrator:
         if (not self.native or trainer or forced_switch or int(own.hp) <= 0 or
                 self._battle_escape_attempts >= 2 or self._last_directive.get("mode") not in
                 ("EXECUTE_MILESTONE", "TEACH_FIELD_MOVE", "HEAL_POKECENTER")):
+            return None
+        if scripted_wild_battle(self.bridge):
+            # Story encounters (FR ghost Marowak, legendaries, Regis) re-trigger or
+            # block the path after an escape: fleeing them is never progress.
             return None
         if (int(enemy.species) in self.desired_species and int(enemy.species) not in self.owned_species and
                 any(count > 0 for item, count in self.bridge.get_inventory().items() if item in BALL_ITEMS.values())):
@@ -2103,9 +2144,11 @@ class AresAutonomousOrchestrator:
                 target = transition.source_xy
         elif self._reentry is not None:
             reentry_map, reentry_edge, until = self._reentry
-            if reentry_map == current_map and self.bridge.frame_count < until:
+            if reentry_map == current_map and self.bridge.frame_count < until and not reentry_edge_used(reentry_edge, position):
                 transition, target = reentry_edge, reentry_edge.source_xy
             else:
+                # A same-map teleport (Petalburg Gym doors) keeps the map key: once we stand on
+                # its arrival tile the next section's exit is re-planned from here.
                 self._reentry = None
         if self.native and transition is not None and transition.panel_xy is not None:
             transition = self._elevator_step(transition)

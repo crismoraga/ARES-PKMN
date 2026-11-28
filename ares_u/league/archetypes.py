@@ -95,7 +95,8 @@ class Situation:
         self.me, self.foe = self.own.fighter, self.foe_side.fighter
 
     def row(self, action: int) -> NDArray[np.float32]:
-        return self.features[self.actions.index(action)]
+        row: NDArray[np.float32] = self.features[self.actions.index(action)]
+        return row
 
     @property
     def moves(self) -> list[int]:

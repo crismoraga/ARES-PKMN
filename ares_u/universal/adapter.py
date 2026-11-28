@@ -390,6 +390,10 @@ class GameAdapter(ABC):
     def item_name(self, item_id: int) -> str:
         return f"objeto {item_id}"
 
+    def is_key_item(self, item_id: int) -> bool:
+        """True for quest/key items (unsellable). Default True keeps the story-return pattern on."""
+        return True
+
     def type_words(self) -> dict[str, str]:
         """Localized type names in dialog text -> English type name."""
         return {}

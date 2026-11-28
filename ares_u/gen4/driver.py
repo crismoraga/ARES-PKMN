@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 from ares_u.gal.games import GAMES
 from ares_u.gen4.layout import layout
@@ -187,13 +188,15 @@ class Driver:
                 out.append((mon.species, mon.level, mon.hp, mon.max_hp))
         return out
 
-    def screens(self) -> np.ndarray:
+    def screens(self) -> NDArray[np.uint8]:
         if hasattr(self.bridge, "screens"):
-            shot: np.ndarray = self.bridge.screens()
+            shot: NDArray[np.uint8] = np.asarray(self.bridge.screens(), dtype=np.uint8)
             return shot
         raw = np.ctypeslib.as_array(self.bridge._emu.display_buffer(), shape=(192 * 2 * 256,))
         v = raw.astype(np.uint32).reshape(384, 256)
-        return np.stack([(v & 0x1F) << 3, ((v >> 5) & 0x1F) << 3, ((v >> 10) & 0x1F) << 3], axis=-1).astype(np.uint8)
+        out: NDArray[np.uint8] = np.stack([(v & 0x1F) << 3, ((v >> 5) & 0x1F) << 3, ((v >> 10) & 0x1F) << 3],
+                                          axis=-1).astype(np.uint8)
+        return out
 
 
 def main() -> None:

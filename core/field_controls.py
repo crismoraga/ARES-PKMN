@@ -29,6 +29,11 @@ OPTION_TARGETS = {0: 2, 1: 1, 2: 1}
 _OPTIONS_TIMEOUT = 4000
 
 
+def choice_menu_open(tasks: set[str]) -> bool:
+    """A script multichoice box (several cursor steps) is waiting for this controller's answer."""
+    return any("Multichoice" in task or "MultiChoice" in task for task in tasks)
+
+
 @dataclass(frozen=True)
 class FieldMoveCapability:
     """Observed own-party HM capability, separate from possession of its item."""
@@ -797,6 +802,11 @@ class FieldMenuController:
                 self._options_retry_after = self.bridge.frame_count + 200_000
                 self.last_result = "options_timeout"
         if self.bridge.frame_count % 8 >= 2:
+            if field and choice_menu_open(tasks):
+                # Hold the choice menu between our cursor steps: a None here lets the
+                # dialogue advancer press A on an intermediate row (Dewford Briney
+                # chose Slateport, row 1, on its way from default row 2 to Petalburg).
+                return 0
             return 0 if self.busy or not field else None
         pokenav = self._pokenav_key() if "okenav" in callback_name.lower() else None
         if pokenav is not None:
