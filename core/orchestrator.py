@@ -2416,7 +2416,7 @@ class AresAutonomousOrchestrator:
         reason = (f"Entrenamiento por relevo: {species_name(self.catalog, int(party[active]['species']))} "
                   f"Nv{int(party[active]['level'])} participa y cede el turno a "
                   f"{species_name(self.catalog, int(party[target]['species']))} Nv{int(party[target]['level'])}")
-        self.last_battle_choice = {"kind": "switch", "index": target, "reason": reason}
+        self.last_battle_choice = cast(Any, {"kind": "switch", "index": target, "reason": reason})
         proof = DamageResult(False, 0, 0, 0, "unsupported", "switch-in training: the trainee leaves before acting")
         return self._audit_decision(BattleDecision("switch", target, 0, 0.0, proof, reason,
                                                    risk_model="switch_in_training"), me, enemy)

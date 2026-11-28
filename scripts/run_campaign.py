@@ -449,7 +449,13 @@ def _verified_checkpoint(directory: Path, game: Game, backend: str,
     # import is healthy recovery evidence, not permission to discard subsequent
     # training/XP from a requested, milestone or periodic save. Only explicitly
     # degraded snapshots lose priority, even if their frame number is greater.
-    candidates.sort(key=lambda path: _degraded_checkpoint_reason(_checkpoint_report(path).get("reason")))
+    reports = {path: _checkpoint_report(path) for path in dict.fromkeys(candidates)}
+    # Training survives restarts: a degraded (stall/error) bundle written after the
+    # party gained levels beats the older healthy one, whose restore would erase them.
+    baseline = next((_party_level_total(reports[path]) for path in reports
+                     if not _degraded_checkpoint_reason(reports[path].get("reason"))), 0)
+    candidates.sort(key=lambda path: _degraded_checkpoint_reason(reports[path].get("reason"))
+                    and _party_level_total(reports[path]) <= baseline)
     skipped = 0
     for checkpoint in dict.fromkeys(candidates):
         if checkpoint.name in excluded:
@@ -487,6 +493,14 @@ def _checkpoint_creation(path: Path) -> int:
         return int(path.name.rsplit("-", 1)[1])
     except (IndexError, ValueError):
         return 0
+
+
+def _party_level_total(report: Mapping[str, object]) -> int:
+    """Sum of the party levels recorded in a manifest status (0 when unknown)."""
+    levels = nested_mapping(report, "status").get("party_levels")
+    if not isinstance(levels, (list, tuple)):
+        return 0
+    return sum(value for value in levels[:6] if type(value) is int and 0 < value <= 100)
 
 
 def _degraded_checkpoint_reason(value: object) -> bool:

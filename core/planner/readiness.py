@@ -54,6 +54,7 @@ MAX_RESTORES_PER_ATTEMPT = 3
 FAR_RESTORE_CAVE_MAPS = 2
 # Levels above the boss's strongest observed member that defeats may demand.
 RETRY_LEVEL_MARGIN = 5
+SUPPORT_WAIVER_DEFEATS = 20  # this many defeats (or a forced deadline) waive the support rule
 SUPPORT_LEVEL_GAP = 8  # after a defeat, a second member within this many levels of the boss roster
 
 
@@ -214,7 +215,11 @@ class CampaignPreparationPolicy:
             # (Norman beat a lone L36 Marshtomp four times): a second member must
             # be able to finish what the lead cannot. Switch-in training levels it.
             support = max((int(mon["level"]) for mon in healthy if mon is not lead), default=0)
-            ready = support >= support_floor
+            # Escape: a boss that already won SUPPORT_WAIVER_DEFEATS times (or a
+            # strategic deadline) will not be beaten by more waiting; a lead at
+            # its level target goes in healed (122 Norman losses, support stuck at L17).
+            waived = record.defeats >= SUPPORT_WAIVER_DEFEATS or bool(record.forced)
+            ready = support >= support_floor or (waived and level >= target)
         if not ready and record.forced and offense:
             return BattleReadiness(True, level, "Strategic deadline: attempt with the current preparation",
                                    battles, exhausted)

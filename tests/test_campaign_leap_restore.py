@@ -1,6 +1,7 @@
 """Pre-battle restore must not undo dungeon progress (FireRed Mt. Moon loop)."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -88,6 +89,53 @@ def test_defeat_escalation_is_capped_by_the_boss_roster(planner: HTNCampaignPlan
     assert not capped.ready and "second" in capped.reason
     backup = _lead(50) | {"level": 23}
     assert policy.assess("CERULEAN_RIVAL", 20, [party[0], backup], [], metadata, roster_level=18).target_level == 23
+
+
+def test_support_rule_is_waived_after_many_defeats_or_a_forced_deadline(planner: HTNCampaignPlanner) -> None:
+    policy = planner.preparation
+    metadata = lambda move: (0, 40)  # noqa: E731
+    party = [_lead(50) | {"level": 38}, _lead(50) | {"level": 14}]
+    for _ in range(19):
+        policy.record_defeat("GYM_5_NORMAN", 31, prepared=True)
+    few = policy.assess("GYM_5_NORMAN", 30, party, [], metadata, roster_level=31)
+    assert not few.ready and "second" in few.reason
+    policy.record_defeat("GYM_5_NORMAN", 31, prepared=True)
+    assert policy.assess("GYM_5_NORMAN", 30, party, [], metadata, roster_level=31).ready
+    # The waiver still needs the lead to meet the level target.
+    weak = [_lead(50) | {"level": 20}, _lead(50) | {"level": 14}]
+    assert not policy.assess("GYM_5_NORMAN", 30, weak, [], metadata, roster_level=31).ready
+    for _ in range(3):
+        policy.record_defeat("OTHER_BOSS", 31, prepared=True)
+    assert not policy.assess("OTHER_BOSS", 30, party, [], metadata, roster_level=31).ready
+    assert policy.force_attempt("OTHER_BOSS")
+    assert policy.assess("OTHER_BOSS", 30, party, [], metadata, roster_level=31).ready
+
+
+def test_restart_prefers_a_degraded_checkpoint_that_kept_the_levels(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    from scripts import run_campaign as campaign
+
+    def bundle(name: str, frame: int, reason: str, levels: list[int]) -> Path:
+        path = tmp_path / name
+        path.mkdir()
+        emulator, controller = f"s{frame}".encode(), f"m{frame}".encode()
+        (path / "emulator.state").write_bytes(emulator)
+        (path / "controller.pt").write_bytes(controller)
+        (path / "manifest.json").write_text(json.dumps({
+            "game": "emerald", "native": False, "frame": frame, "reason": reason,
+            "status": {"party_levels": levels},
+            "emulator_sha256": hashlib.sha256(emulator).hexdigest(),
+            "controller_sha256": hashlib.sha256(controller).hexdigest()}))
+        return path
+    old = bundle("frame-000000001000-1000", 1000, "periodic", [37, 14, 13])
+    same = bundle("frame-000000001100-1500", 1100, "stall_recovery", [37, 14, 13])
+    trained = bundle("frame-000000001200-2000", 1200, "error", [38, 15, 14])
+    (tmp_path / "latest.json").write_text(json.dumps({"directory": trained.name}))
+    assert campaign._verified_checkpoint(tmp_path, "emerald", "synthetic") == trained
+    assert campaign._verified_checkpoint(tmp_path, "emerald", "synthetic", skip=1) == old
+    trained.joinpath("PINNED").write_text("keep")  # markers are untouched by selection
+    assert same.exists() and trained.joinpath("PINNED").exists()
 
 
 def test_training_prefers_wilds_worth_xp(planner: HTNCampaignPlanner) -> None:
