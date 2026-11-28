@@ -58,6 +58,7 @@ from core.observations import OpponentKnowledge, encode_battle, encode_world_sta
 from core.planner.gflownet_team import TeamCandidate, TeamSynthesisGFlowNet
 from core.planner.htn_planner import HTNCampaignPlanner
 from core.planner.readiness import ENGAGE_HP_FRACTION, ENGAGE_PP_FRACTION, best_attack_pp
+from core.planner.team_training import desired_lead, switch_in_target
 from core.progress_watchdog import (
     CampaignStalled, ProgressContext, ProgressObservation, ProgressWatchdog, RecoveryRequest,
 )
@@ -294,6 +295,9 @@ class AresAutonomousOrchestrator:
         self.retain_checkpoints = retain_checkpoints
         self.scene = "bootstrap" if self.native else "overworld"
         self.last_decision: dict[str, object] | None = None
+        self._training_switch_done = False
+        self._lineup_retry_after = 0
+        self._lineup_failures = 0
         self.recent_decisions: deque[dict[str, object]] = deque(maxlen=24)
         self.last_fault: dict[str, object] = {}
         self.last_recovery: dict[str, object] = {}
@@ -1970,6 +1974,8 @@ class AresAutonomousOrchestrator:
                 self._options_reported = ""
                 self._record("options_setup", target={"text_speed": "fast", "battle_scene": "off", "battle_style": "set"})
                 return
+            if self._lineup_request():
+                return
         if self.native and self.topology.catalog is not None:
             settled = self.bridge.get_player_coords_and_map()
             raw_map = self.topology.catalog.maps.get((settled["map_group"], settled["map_num"]))
@@ -2109,7 +2115,9 @@ class AresAutonomousOrchestrator:
         goal_tiles = self._goal_tiles(directive, target)
         transition: WarpTransition | None = None
         if current_map != destination_map:
-            self._reentry = None
+            # A gate unlock redirected to a provider on this very map (Route 12
+            # Snorlax) re-plans from here every frame: keep its section re-entry
+            # (cleared below once a cross-map transition is chosen).
             self._pending_unlock = None
             transition = self._choose_transition(current_map, destination_map, coords, completed, hm_usable,
                                                  allow_surf, goal_tiles)
@@ -2142,6 +2150,8 @@ class AresAutonomousOrchestrator:
                 return
             else:
                 target = transition.source_xy
+        if transition is not None:
+            self._reentry = None
         elif self._reentry is not None:
             reentry_map, reentry_edge, until = self._reentry
             if reentry_map == current_map and self.bridge.frame_count < until and not reentry_edge_used(reentry_edge, position):
@@ -2359,8 +2369,63 @@ class AresAutonomousOrchestrator:
             self._battle_decision = fallback
             self.menu.request_command("move", index=fallback.index)
 
+    def _lineup_request(self) -> bool:
+        """Put the trainee (training) or the strongest member (otherwise) in front via the party menu."""
+        if (not self.native or self.field is None or self.field.busy or
+                self.bridge.frame_count < self._lineup_retry_after or self.bridge.is_in_battle()[0]):
+            return False
+        self._lineup_retry_after = self.bridge.frame_count + 600
+        if self.field.last_result == "swap_timeout":
+            # The menu route failed (unexpected screen): back off instead of fighting the UI.
+            self._lineup_failures += 1
+            self.field.last_result = "idle"
+            self._lineup_retry_after = self.bridge.frame_count + 20_000 * self._lineup_failures
+            self._record("party_lineup_failed", failures=self._lineup_failures)
+            return False
+        try:
+            party = self.bridge.get_decrypted_player_party()
+        except (ValueError, RuntimeError):
+            return False
+        training = self._last_directive.get("mode") == "OPTIMAL_TRAINING_CURRICULUM"
+        lead = desired_lead(party, training)
+        if lead is None:
+            return False
+        self.field.request_party_swap(lead, 0)
+        self._record("party_lineup", lead=lead, training=training,
+                     species=species_name(self.catalog, int(party[lead]["species"])), level=int(party[lead]["level"]))
+        return True
+
+    def _training_switch(self, me: BattlePokemonStruct, enemy: BattlePokemonStruct) -> BattleDecision | None:
+        """Turn 0 of a training wild fight led by a trainee: switch to the carrier (both earn XP)."""
+        if (not self.native or self._training_switch_done or self._battle_turns > 0 or int(me.hp) <= 0 or
+                self._last_directive.get("mode") != "OPTIMAL_TRAINING_CURRICULUM"):
+            return None
+        self._training_switch_done = True
+        _, trainer = self.bridge.is_in_battle()
+        try:
+            flags = int(self.bridge.read_u32(self.bridge.memory_map.battle_flags))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if trainer or flags & 1 or scripted_wild_battle(self.bridge):
+            return None  # doubles and story encounters keep the ordinary plan
+        party = player_party_in_battle_order(self.bridge)
+        active = next((index for index, mon in enumerate(party) if int(mon["pid"]) == int(me.personality)), -1)
+        target = switch_in_target(party, active)
+        if target is None:
+            return None
+        reason = (f"Entrenamiento por relevo: {species_name(self.catalog, int(party[active]['species']))} "
+                  f"Nv{int(party[active]['level'])} participa y cede el turno a "
+                  f"{species_name(self.catalog, int(party[target]['species']))} Nv{int(party[target]['level'])}")
+        self.last_battle_choice = {"kind": "switch", "index": target, "reason": reason}
+        proof = DamageResult(False, 0, 0, 0, "unsupported", "switch-in training: the trainee leaves before acting")
+        return self._audit_decision(BattleDecision("switch", target, 0, 0.0, proof, reason,
+                                                   risk_model="switch_in_training"), me, enemy)
+
     def _decide_battle(self, me: BattlePokemonStruct, enemy: BattlePokemonStruct) -> BattleDecision:
         try:
+            switch = self._training_switch(me, enemy)
+            if switch is not None:
+                return switch
             return self.choose_battle_decision()
         except (ValueError, ArithmeticError, RuntimeError, KeyError, IndexError) as error:
             if not self.fault_tolerant or str(error) == "Party contains an invalid checksum":
@@ -2479,6 +2544,11 @@ class AresAutonomousOrchestrator:
             self.metrics.battles += 1
             self.cache = self.battle_policy.initial_state(1)
             self._battle_decision = None
+            # The live panel must not show the previous battle's brain reason
+            # (RUN/escape paths never reach the brain, so nothing overwrites it).
+            self.last_battle_choice = None
+            self.last_decision = None
+            self._training_switch_done = False
             self._last_enemy_move = 0
             self._battle_turns = 0
             self._battle_escape_attempts = 0

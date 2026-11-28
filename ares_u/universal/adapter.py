@@ -394,6 +394,11 @@ class GameAdapter(ABC):
         """True for quest/key items (unsellable). Default True keeps the story-return pattern on."""
         return True
 
+    def is_gym(self, key: MapKey) -> bool:
+        """True for a badge-giving gym. Default: the localized map label says so ("Gimnasio"/"Gym")."""
+        name = self.map_name(key).lower()
+        return name.startswith("gimnasio") or name.endswith(" gym") or name.startswith("gym ")
+
     def type_words(self) -> dict[str, str]:
         """Localized type names in dialog text -> English type name."""
         return {}

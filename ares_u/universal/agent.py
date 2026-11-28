@@ -44,11 +44,31 @@ BACKTRACK_TICKS = 400    # right after entering a map, going straight back...
 BACKTRACK_FACTOR = 0.25  # ...is discounted (border oscillation)
 PLAN_BONUS = 3.0         # score multiplier of the trip's destination in intermediate maps
 DEFAULT_STARTER_PREFERENCE = ["water", "grass", "fire"]
+GYM_VALUE = 4.0          # pending value of the newest open gym once the team is ready for it
+GYM_NPC_VALUE = 3.0      # talking to trainers / the leader inside that gym
+GYM_RETALK_TICKS = 800   # a gym trainer already talked to can be challenged again after this
+GYM_HEAL_FRACTION = 0.8  # enter a gym only with the team (nearly) healed
+GYM_NEAR_COST = 60       # ...when the gym (and a healer) is at most this route cost away (25 per map hop)
+FROZEN_WALKS = 8         # blocked walks from one cell (all four directions) = controls held by a script
+LOW_PP_FRACTION = 0.15   # damaging-move PP left below which the team needs a Pokemon Center
 
 
 def fold(text: str) -> str:
     """Lowercase without accents (matching of Spanish text)."""
     return "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+
+
+def attack_pp_fraction(party: "tuple[MonInfo, ...] | list[MonInfo]") -> float:
+    """PP left on the damaging moves of the able team members (1.0 when unknown)."""
+    left = total = 0
+    for mon in party:
+        if mon.hp <= 0:
+            continue
+        for move in mon.moves:
+            if move.power > 0 and move.max_pp > 0:
+                left += move.pp
+                total += move.max_pp
+    return left / total if total else 1.0
 
 
 class UniversalAgent:
@@ -109,6 +129,15 @@ class UniversalAgent:
         self.attack_ctx: dict[str, Any] | None = None
         self.seen_battle_lines: deque[str] = deque(maxlen=8)
         self.train_level = 0
+        self.frozen: tuple[Any, int, set[str]] = (None, 0, set())  # (cell, blocked walks there, directions)
+        self.edge_waits = 0  # consecutive ticks skipped with the player outside the map (mid-crossing)
+        # Gym director: badges are the backbone of every Pokemon game's progression.
+        self.gyms_cleared: set[MapKey] = set()         # badge obtained inside that gym
+        self.gym_locked: dict[MapKey, int] = {}        # could not enter it with N badges (locked door)
+        self.gym_need: dict[MapKey, int] = {}          # level to reach before challenging it again
+        self.gym_goal: MapKey | None = None            # the gym we are heading to this tick (if ready)
+        self.gym_cost: int | None = None               # route cost to it from here
+        self.heal_cost: int | None = None              # route cost to the nearest known healer
         self.heal_spots: list[dict[str, Any]] = []
         self.return_mode: dict[str, Any] | None = None
         self.unresolved_quest: list[int] | None = None
@@ -181,6 +210,16 @@ class UniversalAgent:
     def _step(self) -> None:
         self.ad.ensure_settled()  # never reason about a map whose data is still being loaded
         snap = self.ad.snapshot()
+        memory = self.world.maps.get(snap.map)
+        if (snap.mode == "overworld" and memory is not None and memory.width and self.edge_waits < 30
+                and not (0 <= snap.x < memory.width and 0 <= snap.y < memory.height)):
+            # Gen 2 reports x=255 / y=255 for a few frames while crossing a map connection, before
+            # the map id changes: reasoning on it records a fake exit (New Bark "right" -> Route 29).
+            self.edge_waits += 1
+            self.ad.invalidate()
+            self.ad.wait(4)
+            return
+        self.edge_waits = 0
         self.observe(snap)
         if snap.mode == "battle":
             self.battle_tick(snap)
@@ -240,6 +279,14 @@ class UniversalAgent:
                 self.start_return_mode(snap, quest)
         if snap.badges > prev.badges:
             self.gain("badge", snap.badges - prev.badges, snap, f"MEDALLA obtenida (total {snap.badges})")
+            gym = snap.map if self.ad.is_gym(snap.map) else self.gym_goal
+            if gym is not None:
+                self.gyms_cleared.add(gym)
+                self.gym_need.pop(gym, None)
+            record = self.kb.skills.setdefault("gym_badge", {"badges": 0, "levels": []})
+            record["badges"] = int(record.get("badges", 0)) + snap.badges - prev.badges
+            record["levels"] = (list(record.get("levels", [])) + [max(m.level for m in snap.party)])[-20:]
+            self.gym_goal = None
         for old, new in zip(prev.party, snap.party):
             if new.species_id == old.species_id and new.level > old.level:
                 self.gain("level", 1, snap, f"{new.name} sube a nv{new.level}")
@@ -300,7 +347,9 @@ class UniversalAgent:
         memory.visits += 1
         walk = self.last_walk
         transition: tuple[Any, ...] | None = None
-        if walk is not None and walk[3] == self.tick - 1 and walk[0] == prev.map:
+        old_mem = self.world.maps.get(prev.map)
+        if (walk is not None and walk[3] == self.tick - 1 and walk[0] == prev.map and old_mem is not None
+                and (old_mem.width == 0 or (0 <= walk[1][0] < old_mem.width and 0 <= walk[1][1] < old_mem.height))):
             old_info = self.world.maps[prev.map]
             (px, py), direction = walk[1], walk[2]
             dx, dy = DELTAS[direction]
@@ -385,7 +434,8 @@ class UniversalAgent:
                                          "wall_s": round(time.time() - self.start_wall, 1),
                                          "maps_visited": len(visited), "battles": self.stats["battles"],
                                          "wins": self.stats["wins"], "losses": self.stats["losses"],
-                                         "actions": self.stats["actions"], "stalls": self.stats["stalls"]}
+                                         "actions": self.stats["actions"], "stalls": self.stats["stalls"],
+                                         "wasted": self.wasted_actions()}
                 self.log(f"HITO: {name}")
                 self.save_state_file(f"m_{name}")
                 self.timeline.append({"milestone": name, **self.milestones[name]})
@@ -643,6 +693,8 @@ class UniversalAgent:
                 want = 0  # out-levelled the enemy: the team was simply not healed
             self.train_level = max(self.train_level, want)
             self.log(f"Derrota contra {battle['enemies']}: entrenar hasta nv{self.train_level}")
+            if self.ad.is_gym(prev.map) and self.train_level > 0:
+                self.gym_need[prev.map] = max(self.gym_need.get(prev.map, 0), self.train_level)
         elif battle.get("caught"):
             self.stats["caught"] += 1
             self.log("Pokemon capturado")
@@ -827,7 +879,10 @@ class UniversalAgent:
                 if self.stats["brain_errors"] <= 5:
                     self.log(f"Cerebro fallo ({exc.__class__.__name__}: {str(exc)[:60]}); politica propia")
         battle = snap.battle
-        assert battle is not None and battle.me is not None and battle.enemy is not None
+        if battle is None or battle.me is None or battle.enemy is None:
+            # Battle RAM not readable this frame (scripted tutorial battle, transition): first move.
+            self.stats["battle_unreadable"] = self.stats.get("battle_unreadable", 0) + 1
+            return BrainChoice(kind="move", index=0, reason="combate sin datos legibles: primer movimiento")
         me, enemy = battle.me, battle.enemy
         scores: dict[str, float] = {}
         best, best_value, best_eff = 0, -1.0, 1.0
@@ -1022,7 +1077,56 @@ class UniversalAgent:
         if not snap.party:
             return False
         lead = snap.party[0]
-        return snap.party_hp_fraction < 0.4 or snap.able_count == 0 or (lead.hp_fraction < 0.25 and snap.able_count <= 1)
+        if snap.party_hp_fraction < 0.4 or snap.able_count == 0 or (lead.hp_fraction < 0.25 and snap.able_count <= 1):
+            return True
+        if attack_pp_fraction(snap.party) < LOW_PP_FRACTION:
+            return True  # nothing left to attack with: the Pokemon Center also restores PP
+        # Before a gym: arrive healed (only when close, otherwise every scratch would send it back).
+        # ...and only with a healer close by (a far one means walking back across the region).
+        return (self.gym_goal is not None and self.gym_cost is not None and self.gym_cost <= GYM_NEAR_COST
+                and snap.party_hp_fraction < GYM_HEAL_FRACTION and self.heal_cost is not None
+                and self.heal_cost <= GYM_NEAR_COST)
+
+    def wasted_actions(self) -> int:
+        """Actions that changed nothing: refused walks, random steps, wrong answers, reloads."""
+        st = self.stats
+        return int(st.get("walk_blocked", 0) + st.get("random_steps", 0) + st.get("wrong_answers", 0)
+                   + st.get("repeated_questions", 0) + 50 * st.get("reloads", 0))
+
+    # ------------------------------------------------------------------ gym director
+    def gym_candidates(self) -> list[MapKey]:
+        """Known gyms (visited or seen as a warp destination) without their badge, newest first."""
+        order = {k: i for i, k in enumerate(self.world.visited_maps)}
+        rank: dict[MapKey, int] = {}
+        for key, memory in self.world.maps.items():
+            dests = [d for d in memory.warps.values() if d is not None] + list(memory.connections.values())
+            for dest in [key, *dests]:
+                if not self.ad.is_gym(dest):
+                    continue  # ranked by its newest town: a door seen long ago is an old gym
+                rank[dest] = max(rank.get(dest, -1), order.get(dest, -1) if dest == key else order.get(key, -1))
+        # A gym whose town came before the last badge was passed by for a reason (closed, later in
+        # the story): only gyms found after the newest cleared one are candidates.
+        floor = max((rank[k] for k in self.gyms_cleared if k in rank), default=-1)
+        return [k for k in sorted(rank, key=lambda k: -rank[k]) if k not in self.gyms_cleared and rank[k] > floor]
+
+    def update_gym_goal(self, snap: Snapshot) -> None:
+        """Pick the newest open gym; it becomes a strong goal once the team is ready to challenge it."""
+        self.gym_goal = None
+        if not snap.party:
+            return
+        best = max(m.level for m in snap.party)
+        for key in self.gym_candidates():
+            if self.gym_locked.get(key) == snap.badges:
+                continue  # its door did not open with this many badges: come back after the next one
+            if best < self.gym_need.get(key, 0) or self.train_level > 0:
+                return  # newest gym not ready: train first (older gyms are already beaten or locked)
+            self.gym_goal = key
+            return
+
+    def gym_lock(self, key: MapKey, badges: int) -> None:
+        if self.ad.is_gym(key) and self.gym_locked.get(key) != badges:
+            self.gym_locked[key] = badges
+            self.log(f"{self.ad.map_name(key)} cerrado con {badges} medallas: se intentara tras la siguiente")
 
     def training(self, snap: Snapshot) -> bool:
         if not snap.party or self.train_level <= 0:
@@ -1045,6 +1149,9 @@ class UniversalAgent:
             return
         info = self.ad.map_info()
         npcs = self.ad.npcs()
+        self.update_gym_goal(snap)
+        if self.gym_goal == info.key:
+            self.gym_cost = 0
         memory = self.world.mem(info.key)
         cell = (snap.x, snap.y)
         if cell not in memory.visited:
@@ -1093,6 +1200,11 @@ class UniversalAgent:
         self.goal = self.describe_goal(best, info)
         if self.target_ticks > 3 * self.target_dist0 + 40:
             self.log(f"Objetivo abandonado por tiempo: {best.describe()}")
+            door = best.via if best.key[0] == "route" else best.key
+            if door is not None and door[0] == "warp" and door[1] == info.key:
+                dest = memory.warps.get(door[2])  # the gym's own door would not let us in
+                if dest is not None and dest == self.gym_goal:
+                    self.gym_lock(dest, snap.badges)
             self.set_tabu(best.key, 1500)
             self.target = None
             return
@@ -1139,6 +1251,7 @@ class UniversalAgent:
         errand = self.return_mode is not None and info.key not in self.return_mode["targets"]
         train = self.training(snap) and not heal_mode and not probe
         boost = self.return_boost(info.key)
+        in_gym = info.key == self.gym_goal and not heal_mode and not probe
         if probe:
             for npc in npcs:
                 if npc.index not in memory.counter_npcs:
@@ -1192,8 +1305,12 @@ class UniversalAgent:
             elif self.progress_events > last:
                 importance = 1.0 + min(3.0, memory.talk_gain.get(npc.index, 0.0)) + min(2.0, 0.2 * memory.story)
                 kind, value = "retalk", kb.target_value("retalk") * importance * boost
+            elif in_gym and not self.is_tabu(("gymtalk", info.key, npc.index)):
+                kind, value = "retalk", 0.6 * GYM_NPC_VALUE  # challenge again (lost or interrupted)
             else:
                 continue
+            if in_gym and not npc.is_item:
+                value = max(value, GYM_NPC_VALUE)
             for spot in self.heal_spots:
                 if heal_mode and spot["map"] == info.key and spot.get("npc") == npc.index:
                     kind, value = "heal", 5.0
@@ -1228,6 +1345,8 @@ class UniversalAgent:
     def map_pending_value(self, key: MapKey, heal_mode: bool, train: bool, probe: bool = False) -> float:
         memory = self.world.maps.get(key)
         kb = self.kb
+        if key == self.gym_goal and not heal_mode and not probe:
+            return GYM_VALUE  # the newest gym, team ready: the badge is the next story step
         if memory is None or memory.visits == 0:
             return kb.target_value("new_map") * (0.3 if heal_mode else 1.0)
         if heal_mode:
@@ -1271,9 +1390,15 @@ class UniversalAgent:
                       ) -> tuple[float, Target, Cell] | None:
         entry: str | None = getattr(self, "entry", None)
         routes = self.world.route(info.key, entry=entry)
+        if self.gym_goal is not None and self.gym_goal != info.key:
+            self.gym_cost = int(routes[self.gym_goal][0]) if self.gym_goal in routes else None
+        spots = [routes[tuple(s["map"])][0] for s in self.heal_spots if tuple(s["map"]) in routes]
+        self.heal_cost = int(min(spots)) if spots else None
         if not hasattr(self, "visit_links"):
             self.visit_links = {}
-        settled = self.came_from is not None and self.tick - self.came_from[1] > 30
+        # Map data is loaded once settle_until has passed: note unreachable exits right away, or a
+        # split map (Route 2) whose far exit is the plan gets left before anything is learned.
+        settled = self.came_from is not None and self.tick >= self.settle_until
         hurt = self.need_heal(snap)
         heal_mode = hurt and bool(self.heal_spots)
         probe = hurt and not self.heal_spots and any(m.counter_npcs for m in self.world.maps.values())
@@ -1339,8 +1464,12 @@ class UniversalAgent:
         memory = self.world.mem(info.key)
         if target.interact and direction is not None:
             self.ad.face_and_press(direction)
-            self.ad.wait(4)
-            opened = self.ad.dialog_open() or self.ad.in_battle()
+            opened = False
+            for _ in range(4):  # Gen 2 script objects open their text box ~7 frames after A
+                self.ad.wait(4)
+                opened = self.ad.dialog_open() or self.ad.in_battle()
+                if opened:
+                    break
             self.last_talk = {"map": info.key, "npc": target.npc, "cell": goal, "dir": direction, "tick": self.tick}
             if target.kind == "sign":
                 memory.signs_read.add(target.key[2])
@@ -1350,6 +1479,8 @@ class UniversalAgent:
                     memory.counter_npcs.add(target.npc)
                 if target.kind == "heal_probe":
                     memory.heal_probed[target.npc] = self.tick
+                if info.key == self.gym_goal:
+                    self.set_tabu(("gymtalk", info.key, target.npc), GYM_RETALK_TICKS)
                 if opened:
                     memory.talked[target.npc] = self.progress_events
                 else:
@@ -1378,6 +1509,10 @@ class UniversalAgent:
             fails = self.fail_count.get(tkey, 0) + 1
             self.fail_count[tkey] = fails
             self.log(f"No se pudo usar {target.describe()}: tabu (fallo {fails})")
+            if tkey[0] == "warp":
+                dest = memory.warps.get(tkey[2])
+                if dest is not None:
+                    self.gym_lock(dest, snap.badges)
             self.set_tabu(tkey, 3000 * 2 ** min(fails - 1, 6))  # a dead end stays dead longer each time
             self.set_tabu(target.key, 1500)
             self.push_tries.pop(tkey, None)
@@ -1397,6 +1532,12 @@ class UniversalAgent:
     def do_walk(self, direction: Direction, snap: Snapshot, info: MapInfo, target: Target | None = None) -> str:
         self.last_walk = (info.key, (snap.x, snap.y), direction, self.tick)
         outcome = self.ad.walk(direction)
+        if outcome == "blocked":
+            same = self.frozen[0] == (info.key, snap.x, snap.y)
+            self.frozen = ((info.key, snap.x, snap.y), self.frozen[1] + 1 if same else 1, self.frozen[2] | {direction}
+                           if same else {direction})
+        elif outcome not in ("turned", "timeout"):
+            self.frozen = (None, 0, set())
         if outcome in ("blocked", "turned", "timeout"):
             self.stats["walk_blocked"] += 1
             dx, dy = DELTAS[direction]
@@ -1415,6 +1556,19 @@ class UniversalAgent:
 
     # ================================================================== anti-stuck
     def anti_stuck(self, snap: Snapshot, info: MapInfo) -> bool:
+        if self.frozen[1] >= FROZEN_WALKS and len(self.frozen[2]) == len(DIRECTIONS):
+            # Every direction refused from the same cell: a script holds the player (choose a
+            # starter, answer someone). Interact with what is around instead of waiting for a stall.
+            self.frozen = (None, 0, set())
+            self.stats["frozen"] = self.stats.get("frozen", 0) + 1
+            self.log("Movimiento bloqueado en todas las direcciones: interactuar alrededor")
+            for direction in DIRECTIONS:
+                self.ad.face_and_press(direction)
+                self.ad.wait(12)
+                if self.ad.dialog_open() or self.ad.in_battle():
+                    return True
+            self.ad.press("B", 4, 8)
+            return True
         stall = self.tick - max(self.progress_tick, self.weak_tick)
         story_stall = self.tick - self.progress_tick
         level = 0
@@ -1485,7 +1639,7 @@ class UniversalAgent:
     # ================================================================== persistence / reporting
     MEMORY_FIELDS = ("world", "tick", "heal_spots", "milestones", "flags", "return_mode", "unresolved_quest",
                      "stats", "timeline", "progress", "progress_events", "train_level", "stuck_log",
-                     "stuck_events", "tabu", "fail_count")
+                     "stuck_events", "tabu", "fail_count", "gyms_cleared", "gym_locked", "gym_need")
 
     def save_state_file(self, name: str) -> None:
         """Savestate plus the agent's memory (map graph, heal spots, quests) so a run can resume as itself."""

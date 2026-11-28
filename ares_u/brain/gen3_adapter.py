@@ -207,15 +207,58 @@ def best_doubles_entry(entries: Sequence[DoublesEntry], ally_exposed: bool) -> D
     return max(entries, key=lambda item: (doubles_score(item, ally_exposed), -item.target_index, -item.slot))
 
 
+def _doubles_replacement(controller: Any, party: Sequence[dict[str, Any]], features: Any, me: Any, turn: Turn,
+                         trainer: bool, proof: Any) -> Any | None:
+    """Forced replacement in a double battle: the bench member with the best mean strategic matchup
+    (win estimate of sending it in) over the foes still standing."""
+    from core.orchestrator import BattleDecision
+
+    candidates = [index for index in turn.switchable if 0 <= index < len(party)]
+    if not candidates:
+        controller.last_brain_deferral = "doubles_replacement"
+        return None
+    bridge, brain = controller.bridge, _base_brain(controller)
+    knowledge = getattr(controller, "knowledge", None)
+    totals = {index: 0.0 for index in candidates}
+    foes: list[str] = []
+    for battler in [int(value) for value in features.target_battlers][:2]:
+        if battler < 0:
+            continue
+        foe = bridge.get_battle_pokemon(battler)
+        if foe is None or int(foe.hp) <= 0:
+            continue
+        species = int(foe.species)
+        revealed = list(getattr(knowledge, "revealed_moves", {}).get(species, [])) if knowledge is not None else []
+        view = build_view(str(getattr(controller, "game", "emerald")), me, foe, party, replace(turn, doubles=False),
+                          trainer, controller.catalog, revealed, int(getattr(controller, "_battle_turns", 0)))
+        analysis = brain.analyze(view)
+        foes.append(view.enemy.species)
+        for index in candidates:
+            option = analysis.option("switch", index)
+            if option is not None:
+                totals[index] += float(option.details.get("win", option.value))
+    if not foes:
+        controller.last_brain_deferral = "doubles_replacement"
+        return None
+    best = max(candidates, key=lambda index: (totals[index], -index))
+    mean = totals[best] / len(foes)
+    risk = 1.0 - max(0.0, min(1.0, mean))
+    name = str(party[best].get("nickname") or party[best].get("species") or best)
+    reason = f"brain dobles: entra {name} (victoria media {mean:.0%} contra {', '.join(foes)})"[:240]
+    controller.last_battle_choice = {"kind": "switch", "index": best, "source": "learned", "doubles": True,
+                                     "reason": reason, "choice": f"cambio a {name}",
+                                     "scores": {str(index): round(value / len(foes), 3) for index, value in totals.items()}}
+    return BattleDecision("switch", best, 0, risk, proof, reason, 0, "battle_brain_win_probability_complement", risk)
+
+
 def _doubles_decision(controller: Any, party: Sequence[dict[str, Any]], features: Any, me: Any, turn: Turn,
                       trainer: bool, proof: Any) -> Any | None:
     """Per-slot move and target for a double battle; switches and replacements stay with the heuristic."""
     from core.orchestrator import BattleDecision
 
     if turn.forced_switch or int(me.hp) <= 0:
-        controller.last_brain_deferral = "doubles_replacement"
-        return None
-    bridge, brain = controller.bridge, _brain(controller)
+        return _doubles_replacement(controller, party, features, me, turn, trainer, proof)
+    bridge, brain = controller.bridge, _base_brain(controller)
     battlers = [int(value) for value in features.target_battlers]
     ally_slot = battlers[2] if len(battlers) > 2 else -1
     ally = bridge.get_battle_pokemon(ally_slot) if ally_slot >= 0 else None
@@ -307,7 +350,30 @@ def _refusals(controller: Any, me: Any, enemy: Any) -> RefusalMemory:
     return memory
 
 
-def _brain(controller: Any) -> Any:
+SEARCH_ENV = "ARES_BRAIN_SEARCH"          # on/off: decision-time search on top of the brain
+SEARCH_MS_ENV = "ARES_BRAIN_SEARCH_MS"    # per-decision time budget (ms)
+DEFAULT_SEARCH = False                    # see artifacts/brain/report.md (search section)
+DEFAULT_SEARCH_MS = 150.0
+
+
+def search_enabled() -> bool:
+    value = os.environ.get(SEARCH_ENV, "").strip().lower()
+    if value in ("1", "on", "true", "yes"):
+        return True
+    if value in ("0", "off", "false", "no"):
+        return False
+    return DEFAULT_SEARCH
+
+
+def _search_budget() -> float:
+    try:
+        return max(10.0, float(os.environ.get(SEARCH_MS_ENV, DEFAULT_SEARCH_MS)))
+    except ValueError:
+        return DEFAULT_SEARCH_MS
+
+
+def _base_brain(controller: Any) -> Any:
+    """The plain ``BattleBrain`` (analysis, doubles, replacements)."""
     brain = getattr(controller, "_ares_battle_brain", None)
     if brain is None:
         from .brain import BattleBrain
@@ -315,6 +381,28 @@ def _brain(controller: Any) -> Any:
         brain = BattleBrain("brain")
         controller._ares_battle_brain = brain
     return brain
+
+
+def _brain(controller: Any) -> Any:
+    """The decision maker for singles: the brain, or the brain + search when ``ARES_BRAIN_SEARCH`` is on."""
+    if not search_enabled():
+        return _base_brain(controller)
+    searcher = getattr(controller, "_ares_search_brain", None)
+    if searcher is None:
+        from .search import SearchBrain, SearchConfig
+
+        searcher = SearchBrain(_base_brain(controller), SearchConfig(budget_ms=_search_budget()))
+        controller._ares_search_brain = searcher
+    return searcher
+
+
+def _scripted(controller: Any) -> bool:
+    try:
+        from core.orchestrator import scripted_wild_battle
+
+        return bool(scripted_wild_battle(controller.bridge))
+    except (ImportError, AttributeError):
+        return False
 
 
 def learned_battle_decision(controller: Any, party: Sequence[dict[str, Any]], features: Any, me: Any,
@@ -339,8 +427,9 @@ def learned_battle_decision(controller: Any, party: Sequence[dict[str, Any]], fe
         controller.last_brain_deferral = "no_catalog"
         return None
     _, trainer = controller.bridge.is_in_battle()
+    scripted = not trainer and _scripted(controller)
     if turn.doubles:
-        if not trainer:
+        if not trainer and not scripted:
             controller.last_brain_deferral = "doubles_wild"
             return None
         from core.safety.z3_integer_verifier import DamageResult as _Proof
@@ -357,6 +446,8 @@ def learned_battle_decision(controller: Any, party: Sequence[dict[str, Any]], fe
         directive = getattr(controller, "_last_directive", {}) or {}
         escape = (bool(getattr(controller, "native", False)) and int(me.hp) > 0 and
                   int(getattr(controller, "_battle_escape_attempts", 0)) < 2 and directive.get("mode") in _ESCAPE_MODES)
+        if scripted:
+            escape = False  # story encounters re-trigger after an escape: fight them with the brain
         if wanted or escape:
             controller.last_brain_deferral = "wanted_capture" if wanted else "story_escape"
             return None

@@ -143,8 +143,9 @@ class Explorer:
         seen = {start}
         while queue and len(seen) < limit:
             tile, path = queue.popleft()
-            if path and any((tile, d) not in self.blocked and self._target(tile, d) not in self.visits
-                            for d in DIRS):
+            known = self.edges.get(tile, {})
+            if path and any((tile, d) not in self.blocked and d not in known
+                            and self._target(tile, d) not in self.visits for d in DIRS):
                 return path
             for d, nxt in self.edges.get(tile, {}).items():
                 if nxt[0] == start[0] and nxt not in seen:

@@ -54,6 +54,7 @@ MAX_RESTORES_PER_ATTEMPT = 3
 FAR_RESTORE_CAVE_MAPS = 2
 # Levels above the boss's strongest observed member that defeats may demand.
 RETRY_LEVEL_MARGIN = 5
+SUPPORT_LEVEL_GAP = 8  # after a defeat, a second member within this many levels of the boss roster
 
 
 def best_attack_pp(mon: Mapping[str, Any], move_info: Callable[[int], tuple[int, int, int]],
@@ -207,6 +208,13 @@ class CampaignPreparationPolicy:
         ready = offense and level >= target
         if not ready and exhausted and advantage and not record.retry_level:
             ready = level >= max(5, math.ceil(recommended * 0.5))
+        support_floor = roster_level - SUPPORT_LEVEL_GAP
+        if ready and record.retry_level and roster_level > 0:
+            # A defeat at an adequate lead level means one Pokemon was not enough
+            # (Norman beat a lone L36 Marshtomp four times): a second member must
+            # be able to finish what the lead cannot. Switch-in training levels it.
+            support = max((int(mon["level"]) for mon in healthy if mon is not lead), default=0)
+            ready = support >= support_floor
         if not ready and record.forced and offense:
             return BattleReadiness(True, level, "Strategic deadline: attempt with the current preparation",
                                    battles, exhausted)
@@ -215,6 +223,8 @@ class CampaignPreparationPolicy:
                       "Usable offense and sufficient preparation; attempt story objective")
             if exhausted:
                 reason += "; training slice exhausted"
+        elif record.retry_level and roster_level > 0 and level >= target:
+            reason = f"Observed defeat with a lone strong lead: train a second Pokemon to L{support_floor}"
         else:
             reason = ("Observed trainer defeat requires targeted preparation" if record.retry_level else
                       "Prepare useful offense; reassess within a bounded training slice")

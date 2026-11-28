@@ -84,6 +84,9 @@ MAP_NAMES_GEN2: dict[tuple[int, int], str] = {
     (3, 1): "Torre Bellsprout 1F", (3, 2): "Torre Bellsprout 2F", (3, 3): "Torre Bellsprout 3F",
     (20, 1): "Centro Pokemon 2F",
 }
+# The first rival battle happens in Cherrygrove City (26.3) on the way back from Mr. Pokemon: measurement only.
+RIVAL_FLAGS = {"trainer_won@26.3"}
+SPRITE_POKE_BALL = 0x54  # verified: the three starter balls in Elm's lab (diag-c2 latest.state)
 STORY_MAPS = {"left_new_bark": (24, 3), "cherrygrove": (26, 3), "mr_pokemon_house": (26, 10),
               "violet": (10, 5), "sprout_tower": (3, 1)}
 
@@ -344,6 +347,8 @@ class Gen2Adapter(GameAdapter):
             out.append("starter")
         if "first_battle_won" in flags:
             out.append("first_battle_won")
+        if any(flag.startswith("trainer_won@") and flag in RIVAL_FLAGS for flag in flags):
+            out.append("rival_beaten")
         for name, key in STORY_MAPS.items():
             if key in visited:
                 out.append(name)
@@ -468,7 +473,8 @@ class Gen2Adapter(GameAdapter):
                 continue
             index = raw[1]
             obj = objects[16 * index: 16 * index + 16] if index < 16 else b"\x00" * 16
-            is_item = (obj[8] & 0x0F) == 1  # OBJECTTYPE_ITEMBALL
+            # OBJECTTYPE_ITEMBALL, or any Poke Ball sprite (Elm's starter balls are script objects).
+            is_item = (obj[8] & 0x0F) == 1 or raw[0] == SPRITE_POKE_BALL
             out.append(Npc(index=index, x=raw[16] - 4, y=raw[17] - 4, sprite=raw[0], visible=True,
                            moving=obj[4] not in (0x00, 0x01, 0x05, 0x06, 0x07, 0x08), is_item=is_item))
         return out

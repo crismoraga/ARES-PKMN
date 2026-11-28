@@ -39,6 +39,20 @@ def _controller(spec: dict[str, Any], state: dict[str, Any]) -> Controller:
 
         method, weights, _ = load_weights(Path(str(spec["native"])))
         controller = make_neural(method, weights, True, "native")
+    elif "archetype" in spec:
+        from ares_u.league.archetypes import ArchetypeController
+
+        controller = ArchetypeController(str(spec["archetype"]))
+    elif "search" in spec:
+        from .brain import BattleBrain
+        from .search import SearchBrain, SearchConfig
+        from .stadium_adapter import BrainController
+
+        checkpoint = spec.get("checkpoint")
+        base = BattleBrain("brain", Path(str(checkpoint)) if checkpoint else None,
+                           strategy_weight=float(spec.get("weight", 2.0)))
+        config = SearchConfig(**{key: value for key, value in dict(spec["search"]).items()})
+        controller = BrainController(SearchBrain(base, config), name=str(spec.get("name", "search")))
     elif "brain" in spec:
         from .brain import BattleBrain
         from .stadium_adapter import BrainController
@@ -74,12 +88,20 @@ def evaluate(task: dict[str, Any], state: dict[str, Any]) -> list[dict[str, Any]
         return Episode(env, controllers, (False, False), {"index": index, "agent_side": flip})
 
     records = []
+    timer = getattr(getattr(agent, "brain", None), "decision_ms", None)
+    timed_from = len(timer) if isinstance(timer, list) else 0
     for result in run_episodes(next_episode, int(task.get("concurrency", 32)), rng):
         side = int(result.tag["agent_side"])
         counters = result.counters[side]
         records.append({"index": result.tag["index"], "score": (float(result.outcome[side]) + 1) / 2,
                         "turns": result.turns, "switches": counters.switches,
                         "ineffective": counters.ineffective, "voluntary": counters.voluntary})
+    if isinstance(timer, list) and len(timer) > timed_from:
+        times = sorted(timer[timed_from:])
+        timing = {"ms_mean": sum(times) / len(times), "ms_p95": times[int(0.95 * (len(times) - 1))],
+                  "searched": len(times)}
+        for record in records:
+            record.update(timing)
     return sorted(records, key=lambda record: int(record["index"]))
 
 

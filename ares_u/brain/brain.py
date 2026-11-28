@@ -91,8 +91,27 @@ class PolicyNet:
         self.meta = meta
 
     def probs(self, inputs: Sequence[PolicyInput]) -> NDArray[np.float64]:
-        probs, _ = policy_numpy(self.model, stack([item.observation for item in inputs]))
+        # A small forward pass: torch's default intra-op pool (one thread per core) oversubscribes a loaded
+        # CPU (campaign workers, evaluations) and was measured 5-15x slower (artifacts/brain/eval/search_timing.json).
+        import torch
+
+        previous = torch.get_num_threads()
+        threads = _threads()
+        if previous != threads:
+            torch.set_num_threads(threads)
+        try:
+            probs, _ = policy_numpy(self.model, stack([item.observation for item in inputs]))
+        finally:
+            if previous != threads:
+                torch.set_num_threads(previous)
         return probs
+
+
+def _threads() -> int:
+    try:
+        return max(1, int(os.environ.get("ARES_BRAIN_THREADS", "1")))
+    except ValueError:
+        return 1
 
 
 @dataclass

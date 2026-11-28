@@ -25,6 +25,18 @@ from core.planner.readiness import FAR_RESTORE_CAVE_MAPS, FAR_RESTORE_TRIP, LOW_
 from core.shopping import healing_stock, read_money, shopping_need
 
 
+def training_trapped(training: dict[str, Any], objective_map: tuple[int, int], bridge: GBABridgeProtocol) -> bool:
+    """No training map is reachable and the avatar stands in the objective's own map.
+
+    ``_training_directive`` then only holds the objective tile as a placeholder
+    destination (no ``training_route``), which cannot be walked to for grinding.
+    """
+    if training.get("training_route"):
+        return False
+    coords = bridge.get_player_coords_and_map()
+    return (int(coords["map_group"]), int(coords["map_num"])) == tuple(objective_map)
+
+
 @dataclass(frozen=True)
 class CompletionPredicate:
     kind: Literal["flag", "var_at_least", "item", "party_species", "map"]
@@ -834,7 +846,14 @@ class HTNCampaignPlanner:
                                                      completed, party_summary)
                 training.update(preparation_reason=readiness.reason, trained_battles=readiness.trained_battles,
                                 training_budget_exhausted=readiness.budget_exhausted)
-                return training
+                if self.catalog is None or not training_trapped(training, task.map_key, bridge):
+                    return training
+                # Inside the objective's own one-way rooms (Petalburg Gym doors) no
+                # grass is walkable: the training fallback "dest" is the leader tile
+                # behind a door, a stationary loop. Engage; a loss returns to a center.
+                readiness = replace(readiness, reason="No walkable training ground from inside "
+                                    f"{task.milestone_id}'s map; engage with the current team")
+                self.last_engage_note = readiness.reason
             missing_moves = [move for move in task.required_moves
                              if not any(move in mon["moves"] for mon in party_summary)]
             if missing_moves:

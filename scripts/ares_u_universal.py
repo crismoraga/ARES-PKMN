@@ -82,6 +82,48 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+TRANSFER_MILESTONES = ("starter", "left_new_bark", "first_battle_won", "cherrygrove", "mr_pokemon_house",
+                       "rival_beaten", "violet", "zephyr_badge")
+
+
+def transfer_table(with_kb: dict[str, Any], without: dict[str, Any],
+                   milestones: tuple[str, ...] = TRANSFER_MILESTONES) -> list[str]:
+    """Markdown rows: frames / actions / wasted actions to each milestone, with vs without the KB."""
+    rows = ["| hito | frames con KB | frames sin KB | ratio sin/con | acciones con/sin | desperdiciadas con/sin |",
+            "|---|---:|---:|---:|---:|---:|"]
+    for name in milestones:
+        a, b = with_kb["milestones"].get(name), without["milestones"].get(name)
+
+        def cell(m: dict[str, Any] | None, field: str) -> str:
+            return "-" if m is None or m.get(field) is None else f"{m[field]:,}"
+        ratio = f"{b['frame'] / a['frame']:.2f}" if a and b and a["frame"] else "-"
+        rows.append(f"| {name} | {cell(a, 'frame')} | {cell(b, 'frame')} | {ratio} | "
+                    f"{cell(a, 'actions')} / {cell(b, 'actions')} | {cell(a, 'wasted')} / {cell(b, 'wasted')} |")
+    return rows
+
+
+def cmd_transfer(args: argparse.Namespace) -> int:
+    runs = UNIVERSAL / "runs"
+    with_kb = json.loads((runs / args.with_kb / "report.json").read_text(encoding="utf-8"))
+    without = json.loads((runs / args.without / "report.json").read_text(encoding="utf-8"))
+    lines = [f"# Transferencia Rojo -> Cristal (generado {time.strftime('%Y-%m-%d %H:%M')})", "",
+             f"Con KB: `{args.with_kb}` ({with_kb['frames']:,} frames, {with_kb['maps_visited']} mapas). "
+             f"Sin KB (control): `{args.without}` ({without['frames']:,} frames, {without['maps_visited']} mapas).",
+             "", *transfer_table(with_kb, without), ""]
+    for label, report in (("con KB", with_kb), ("sin KB", without)):
+        st = report["stats"]
+        lines.append(f"- {label}: combates {st.get('battles', 0)} (ganados {st.get('wins', 0)}, derrotas "
+                     f"{st.get('losses', 0)}), atascos {st.get('stalls', 0)}, recargas {st.get('reloads', 0)}, "
+                     f"pasos bloqueados {st.get('walk_blocked', 0)}, pasos aleatorios {st.get('random_steps', 0)}, "
+                     f"heredado {report.get('inherited', {})}")
+    out = Path(args.out)
+    if args.append_notes and out.exists():
+        lines += ["", out.read_text(encoding="utf-8").split("<!-- notes -->", 1)[-1].strip()]
+    out.write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+    print(out)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -101,6 +143,12 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--verbose", action="store_true")
     run.add_argument("--fresh-memory", action="store_true", help="ignore <start>.mem (agent memory) next to the state")
     run.set_defaults(func=cmd_run)
+    tr = sub.add_parser("transfer", help="write the with/without knowledge-base comparison")
+    tr.add_argument("--with-kb", default="universal-cristal")
+    tr.add_argument("--without", default="universal-cristal-nokb")
+    tr.add_argument("--out", default=str(UNIVERSAL / "transfer.md"))
+    tr.add_argument("--append-notes", action="store_true", help="keep the text after <!-- notes --> in --out")
+    tr.set_defaults(func=cmd_transfer)
     args = parser.parse_args(argv)
     result: Any = args.func(args)
     return int(result)

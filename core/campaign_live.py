@@ -174,6 +174,13 @@ def _map_name(controller: Any, key: tuple[int, int]) -> str:
     return f"{key[0]}.{key[1]}"
 
 
+def _same_enemy(recorded: object, live: Mapping[str, Any] | None) -> bool:
+    """A decision's recorded opponent matches the live one (unknown counts as a match)."""
+    if not isinstance(recorded, Mapping) or live is None or not recorded.get("name") or not live.get("name"):
+        return True
+    return recorded.get("name") == live.get("name") and recorded.get("level") == live.get("level")
+
+
 def _mapping(value: object) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
@@ -405,9 +412,14 @@ class CampaignLivePublisher:
             return None
         own = battle.get("own") if isinstance(battle.get("own"), Mapping) else None
         enemy = battle.get("enemy") if isinstance(battle.get("enemy"), Mapping) else None
+        # "me" is gBattleMons[0], the player's active battler in singles (it
+        # follows switches), never party slot 0.
         result: dict[str, Any] = {"trainer": bool(battle.get("trainer")), "me": own, "enemy": enemy}
         decision = getattr(controller, "last_decision", None)
         brain = getattr(controller, "last_battle_choice", None)
+        if isinstance(decision, Mapping) and not _same_enemy(decision.get("enemy"), enemy):
+            # A decision about another opponent (previous battle) is stale.
+            decision = brain = None
         if brain is not None:
             result["choice"] = getattr(brain, "kind", None) or (brain.get("kind") if isinstance(brain, Mapping) else None)
             result["index"] = getattr(brain, "index", None) if not isinstance(brain, Mapping) else brain.get("index")

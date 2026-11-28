@@ -46,6 +46,8 @@ def agent_spec(name: str, weight: float = STRATEGY_WEIGHT) -> dict[str, Any]:
     if name.startswith("brain_w"):
         return {"brain": "brain", "weight": float(name[len("brain_w"):]), "checkpoint": str(DEFAULT_CHECKPOINT),
                 "name": name}
+    if name.startswith("search"):
+        return {"search": search_config(name), "weight": weight, "checkpoint": str(DEFAULT_CHECKPOINT), "name": name}
     if name == "campaign":
         return {"campaign": True}
     if name == "native":
@@ -55,10 +57,33 @@ def agent_spec(name: str, weight: float = STRATEGY_WEIGHT) -> dict[str, Any]:
     raise ValueError(f"unknown agent {name}")
 
 
+SEARCH_KEYS = {"p": ("prior_weight", float), "w": ("max_worlds", int), "d": ("depth", int),
+               "n": ("foe_noise", float), "b": ("budget_ms", float), "l": ("leaf_scale", float)}
+EVAL_SEARCH = {"min_worlds": 1, "max_worlds": 6, "budget_ms": None, "depth": 6}  # fixed worlds: reproducible
+ARCHETYPE_OPPONENTS = ("stall", "setup", "pivot", "gambler", "disruptor", "nash")
+
+
+def search_config(name: str) -> dict[str, Any]:
+    """``search`` / ``search_p1_w8_d4_n0.1_b150``: SearchConfig fields from the agent name."""
+    config: dict[str, Any] = dict(EVAL_SEARCH)
+    for token in name.split("_")[1:]:
+        key, value = token[:1], token[1:]
+        if key in SEARCH_KEYS and value:
+            field_name, kind = SEARCH_KEYS[key]
+            config[field_name] = kind(value)
+    if config.get("budget_ms") is not None:
+        config["min_worlds"] = 2
+    return config
+
+
 def opponent_spec(name: str, lookahead: int) -> dict[str, Any]:
     if name == "lookahead":
         return {"lookahead": lookahead}
-    return {"heuristic": name}
+    if name in ARCHETYPE_OPPONENTS:
+        return {"archetype": name}
+    if name in ("greedy", "prior", "random"):
+        return {"heuristic": name}
+    return agent_spec(name)
 
 
 def read(path: Path) -> dict[str, Any]:
@@ -102,11 +127,21 @@ def run(args: argparse.Namespace) -> Path:
                                          "switch_rate": float(np.sum([row["switches"] for row in records]) /
                                                               max(1, np.sum([row["voluntary"] for row in records]))),
                                          "ineffective": int(np.sum([row["ineffective"] for row in records]))}
+                    timed = [row for row in records if "ms_mean" in row]
+                    if timed:
+                        data["meta"][key]["ms_mean"] = round(float(np.mean([row["ms_mean"] for row in timed])), 1)
+                        data["meta"][key]["ms_p95"] = round(float(np.max([row["ms_p95"] for row in timed])), 1)
                     write(out, data)
                     score = float(np.mean(data["results"][key]))
                     print(f"[brain-eval] {key}: {score:.4f} over {len(records)} battles "
                           f"({data['meta'][key]['seconds']} s)", flush=True)
     return out
+
+
+def contrast_pairs(agents: set[str] | dict[str, Any]) -> list[tuple[str, str]]:
+    """The primary family plus every search variant against the brain it searches on top of."""
+    extra = [(name, "brain") for name in sorted(agents) if name.startswith("search")]
+    return list(PRIMARY) + extra
 
 
 def pairs(scores: list[float]) -> NDArray[np.float64]:
@@ -127,8 +162,9 @@ def summarize(data: dict[str, Any]) -> dict[str, Any]:
         cells[key] = {"agent": agent, "split": split, "opponent": opponent, "battles": len(scores),
                       "score": float(np.mean(scores)), "ci": [low, high], **data.get("meta", {}).get(key, {})}
     contrasts: list[dict[str, Any]] = []
+    all_agents = {name for agents in groups.values() for name in agents}
     for (split, opponent), agents in sorted(groups.items()):
-        for first, second in PRIMARY:
+        for first, second in contrast_pairs(all_agents):
             if first in agents and second in agents:
                 size = min(len(agents[first]), len(agents[second]))
                 diff = pairs(agents[first][:size]) - pairs(agents[second][:size])
@@ -138,7 +174,7 @@ def summarize(data: dict[str, Any]) -> dict[str, Any]:
                                   "p": sign_flip_p(diff)})
     # pooled over the test splits (same opponent): concatenated team pairs
     for opponent in sorted({key[1] for key in groups}):
-        for first, second in PRIMARY:
+        for first, second in contrast_pairs(all_agents):
             diffs = []
             for split in TEST_SPLITS:
                 agents = groups.get((split, opponent), {})
@@ -247,12 +283,106 @@ def report(args: argparse.Namespace) -> Path:
                          f"{row['hp_saved_frac']:+.4f} | [{row['hp_saved_ci95'][0]:+.3f}, {row['hp_saved_ci95'][1]:+.3f}] | "
                          f"{row['learned_better']} | {row['heuristic_better']} | {row['ties']} | "
                          f"{row['learned_losses']}/{row['heuristic_losses']} | {row['turns_learned']}/{row['turns_heuristic']} |")
+    search_lines, search_summary = search_section()
+    extra += search_lines
+    if search_summary:
+        full["search"] = search_summary
+        (OUT.parent / "report.json").write_text(json.dumps(full, indent=1), encoding="utf-8")
     notes = OUT.parent / "conclusions.md"  # hand-written reading of the numbers above
     if notes.is_file():
         extra += ["", notes.read_text(encoding="utf-8").rstrip()]
     extra.append("")
     (OUT.parent / "report.md").write_text(text + chr(10).join(extra), encoding="utf-8")
     return OUT.parent / "report.md"
+
+
+def search_section() -> tuple[list[str], dict[str, Any]]:
+    """Report lines for the decision-time search (``search_eval.json``, ``tuning_search.json``, timing)."""
+    path = OUT / "search_eval.json"
+    if not path.exists():
+        return [], {}
+    data = read(path)
+    results: dict[str, list[float]] = data.get("results", {})
+    meta: dict[str, Any] = data.get("meta", {})
+    opponents = sorted({key.split("|")[2] for key in results})
+    rows: list[dict[str, Any]] = []
+    for opponent in opponents:
+        diffs = []
+        for split in TEST_SPLITS:
+            first, second = results.get(f"search|{split}|{opponent}"), results.get(f"brain|{split}|{opponent}")
+            if first is None or second is None:
+                continue
+            size = min(len(first), len(second))
+            diff = pairs(first[:size]) - pairs(second[:size])
+            diffs.append(diff)
+            low, high = bootstrap_mean_ci(diff)
+            rows.append({"opponent": opponent, "split": split, "brain": float(np.mean(second[:size])),
+                         "search": float(np.mean(first[:size])), "battles": size, "diff": float(diff.mean()),
+                         "ci": [low, high], "p": sign_flip_p(diff),
+                         "ms_mean": meta.get(f"search|{split}|{opponent}", {}).get("ms_mean")})
+        if len(diffs) == len(TEST_SPLITS):
+            diff = np.concatenate(diffs)
+            low, high = bootstrap_mean_ci(diff)
+            rows.append({"opponent": opponent, "split": "test_pooled", "diff": float(diff.mean()), "ci": [low, high],
+                         "p": sign_flip_p(diff), "pairs": int(diff.size)})
+    pooled = [row for row in rows if row["split"] == "test_pooled"]
+    for row, adjusted in zip(pooled, holm([row["p"] for row in pooled])):
+        row["p_holm"] = adjusted
+    # pre-registered default criterion: every non-self opponent, clustered by team pair (the same team pairs
+    # meet every opponent, so the per-pair diff is averaged over opponents before the bootstrap)
+    rivals = [opponent for opponent in opponents if opponent != "brain"]
+    clustered = []
+    for split in TEST_SPLITS:
+        stack_rows = []
+        for opponent in rivals:
+            first, second = results.get(f"search|{split}|{opponent}"), results.get(f"brain|{split}|{opponent}")
+            if first is not None and second is not None:
+                size = min(len(first), len(second))
+                stack_rows.append(pairs(first[:size]) - pairs(second[:size]))
+        if len(stack_rows) == len(rivals) and stack_rows:
+            size = min(len(row) for row in stack_rows)
+            clustered.append(np.mean([row[:size] for row in stack_rows], axis=0))
+    if clustered and len(clustered) == len(TEST_SPLITS):
+        diff = np.concatenate(clustered)
+        low, high = bootstrap_mean_ci(diff)
+        rows.append({"opponent": f"all {len(rivals)} rivals (clustered by team pair)", "split": "test_pooled",
+                     "diff": float(diff.mean()), "ci": [low, high], "p": sign_flip_p(diff), "pairs": int(diff.size)})
+    timing_path = OUT / "search_timing.json"
+    timing = json.loads(timing_path.read_text(encoding="utf-8")) if timing_path.exists() else {}
+    tuning = read(OUT / "tuning_search.json").get("results", {})
+    tuned: list[str] = []
+    for name in sorted({key.split("|")[0] for key in tuning if key.startswith("search")}):
+        parts = [pairs(tuning[f"{name}|gen1_train|{opp}"]) - pairs(tuning[f"brain|gen1_train|{opp}"])
+                 for opp in ("greedy", "prior") if f"{name}|gen1_train|{opp}" in tuning and
+                 f"brain|gen1_train|{opp}" in tuning]
+        if parts:
+            diff = np.concatenate(parts)
+            low, high = bootstrap_mean_ci(diff)
+            tuned.append(f"| {name} | {diff.mean():+.4f} | [{low:+.4f}, {high:+.4f}] | {diff.size} |")
+    lines = ["", "## Decision-time search (ares_u/brain/search.py)", "",
+             "SearchBrain = BattleBrain prior (E1 log pi + w x strategy value) + belief-sampled, depth-limited Monte "
+             "Carlo over the Stadium engine: each world resamples the foe's unrevealed moves (level-up learnset at its "
+             "level), IVs, nature and ability and its unseen team mates (species of the game's generations); every "
+             "candidate is played in every world with common random numbers (foe reply Greedy, 25 % random; then Greedy "
+             "both sides for 6 turns; leaf = HP margin); choice = argmax Q + 0.3 log softmax(prior). Evaluation uses a "
+             "fixed 6 worlds per decision (reproducible); the campaign uses a 150 ms budget. Paired difference "
+             "search - brain over team pairs, 95 % bootstrap CI, sign-flip p, Holm over the opponents (pooled rows).", "",
+             "| opponent | split | brain | search | diff | 95% CI | p | p Holm | ms/decision |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for row in rows:
+        lines.append(f"| {row['opponent']} | {row['split']} | {row.get('brain', float('nan')):.3f} | "
+                     f"{row.get('search', float('nan')):.3f} | {row['diff']:+.4f} | [{row['ci'][0]:+.4f}, "
+                     f"{row['ci'][1]:+.4f}] | {row['p']:.4f} | {row.get('p_holm', float('nan')):.4f} | "
+                     f"{row.get('ms_mean') or ''} |")
+    if tuned:
+        lines += ["", "Tuning (validation split gen1_train only, vs greedy + prior pooled, search variant - brain):", "",
+                  "| variant | diff | 95% CI | pairs |", "|---|---|---|---|"] + tuned
+    if timing:
+        lines += ["", f"Real-time check (150 ms budget, {timing.get('load', '')}): {timing.get('decisions')} decisions, "
+                  f"total mean {timing.get('ms_mean')} ms, p95 {timing.get('ms_p95')} ms, max {timing.get('ms_max')} ms; "
+                  f"search part mean {timing.get('search_ms_mean')} ms, p95 {timing.get('search_ms_p95')} ms; "
+                  f"{timing.get('worlds_mean')} worlds per decision."]
+    return lines, {"rows": rows, "timing": timing}
 
 
 def tune(args: argparse.Namespace) -> Path:

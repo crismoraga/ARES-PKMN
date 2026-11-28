@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Protocol
 
 from ares_u.battle.agents import Choice, Decision
 from ares_u.battle.env import BattleEnv
@@ -29,6 +31,12 @@ from core.stadium.engine import BURN, FREEZE, PARALYSIS, POISON, SLEEP_MASK, TOX
 from .api import GEN3_INDEX_TYPE, BattleView, BrainChoice, MonView, MoveView, category_for
 from .brain import BattleBrain
 from .strategy import national_number
+
+
+class Chooser(Protocol):
+    """Anything with the brain's batched ``choose_many`` (``BattleBrain``, ``search.SearchBrain``)."""
+
+    def choose_many(self, views: Sequence[BattleView]) -> list[BrainChoice]: ...
 
 _STATUS = ((SLEEP_MASK, "slp"), (TOXIC, "tox"), (POISON, "psn"), (BURN, "brn"), (FREEZE, "frz"),
            (PARALYSIS, "par"))
@@ -124,7 +132,7 @@ def action_of(env: BattleEnv, side: int, choice: BrainChoice, legal: list[int]) 
 @dataclass
 class BrainController:
     """A Stadium controller that plays through ``view_of`` -> ``BattleBrain`` (batched)."""
-    brain: BattleBrain
+    brain: BattleBrain | Chooser
     name: str = "brain"
     wants_obs: bool = False
 
