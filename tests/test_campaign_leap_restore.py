@@ -83,7 +83,11 @@ def test_defeat_escalation_is_capped_by_the_boss_roster(planner: HTNCampaignPlan
     metadata = lambda move: (0, 40)  # noqa: E731
     assert policy.assess("CERULEAN_RIVAL", 20, party, [], metadata).target_level == 30
     capped = policy.assess("CERULEAN_RIVAL", 20, party, [], metadata, roster_level=18)
-    assert capped.target_level == 18 + RETRY_LEVEL_MARGIN and capped.ready
+    assert capped.target_level == 18 + RETRY_LEVEL_MARGIN
+    # A lone L23 lead after a defeat is not ready: the later "lone strong lead" rule asks for a second trained member.
+    assert not capped.ready and "second" in capped.reason
+    backup = _lead(50) | {"level": 23}
+    assert policy.assess("CERULEAN_RIVAL", 20, [party[0], backup], [], metadata, roster_level=18).target_level == 23
 
 
 def test_training_prefers_wilds_worth_xp(planner: HTNCampaignPlanner) -> None:
