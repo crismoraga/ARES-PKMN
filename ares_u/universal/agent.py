@@ -31,6 +31,7 @@ from typing import Any, Callable
 import numpy as np
 
 from .adapter import GameAdapter
+from .gates import GateTracker
 from .knowledge import KnowledgeBase, words
 from .model import DELTAS, DIRECTIONS, Direction, MapInfo, MapKey, MenuInfo, MonInfo, MoveInfo, Npc, Snapshot
 from .world import PASSABLE, Cell, Target, World, bfs, edge_cells, first_step, interaction_cells
@@ -134,6 +135,8 @@ class UniversalAgent:
         # Gym director: badges are the backbone of every Pokemon game's progression.
         self.gyms_cleared: set[MapKey] = set()         # badge obtained inside that gym
         self.gym_locked: dict[MapKey, int] = {}        # could not enter it with N badges (locked door)
+        self.gates = GateTracker()                     # badge-gated maps: a guard pushed us back (until next badge)
+        self.cur_badges = 0
         self.gym_need: dict[MapKey, int] = {}          # level to reach before challenging it again
         self.gym_goal: MapKey | None = None            # the gym we are heading to this tick (if ready)
         self.gym_cost: int | None = None               # route cost to it from here
@@ -259,8 +262,10 @@ class UniversalAgent:
             self.stats["maps"] = len(self.world.visited_maps)
             self.check_milestones(snap)
             return
+        self.cur_badges = snap.badges
         if snap.map != prev.map:
             self.on_map_change(prev, snap)
+        self.track_gate(prev, snap)
         if snap.event_flags > prev.event_flags:
             self.gain("event", min(5, snap.event_flags - prev.event_flags), snap,
                       f"Evento de historia (+{snap.event_flags - prev.event_flags} flags)")
@@ -278,6 +283,8 @@ class UniversalAgent:
             if quest and not picked and snap.mode != "battle":
                 self.start_return_mode(snap, quest)
         if snap.badges > prev.badges:
+            for gone in self.gates.unlock_expired(snap.badges):
+                self.log(f"Medalla nueva: se reabre la salida {gone[0]} de {self.ad.map_name(gone[1])}")
             self.gain("badge", snap.badges - prev.badges, snap, f"MEDALLA obtenida (total {snap.badges})")
             gym = snap.map if self.ad.is_gym(snap.map) else self.gym_goal
             if gym is not None:
@@ -342,6 +349,10 @@ class UniversalAgent:
         self.log(message)
 
     def on_map_change(self, prev: Snapshot, snap: Snapshot) -> None:
+        came = self.came_from[0] if self.came_from is not None else None
+        pushed = self.gates.map_changed(snap.map, came, self.tick)
+        if pushed is not None:
+            self.gate_lock(pushed["exit"], pushed["badges"])
         memory = self.world.mem(snap.map)
         first = memory.visits == 0
         memory.visits += 1
@@ -386,6 +397,46 @@ class UniversalAgent:
             self.gain("new_map", 1, snap, f"Nuevo mapa: {name}")
         else:
             self.log(f"Entra a {name} ({why[:60]})")
+
+    def track_gate(self, prev: Snapshot, snap: Snapshot) -> None:
+        """Guard detection: a dialog right after a walk step that hands the player back no further along."""
+        if snap.mode == "battle" or snap.battle is not None:
+            self.gates.cancel()
+        elif snap.mode == "text" and prev.mode != "text":
+            walk = self.last_walk
+            if walk is not None and walk[0] == snap.map:
+                talked = self.last_talk is not None and self.last_talk["tick"] >= walk[3]
+                self.gates.dialog_started(snap.map, walk[1], walk[2], self.tick, snap.badges, walk[3], talked,
+                                          self.gate_exit(self.target, snap.map))
+        elif snap.mode == "overworld" and not snap.joy_locked and self.gates.pending is not None:
+            self.gates.dialog_ended(snap.map, (snap.x, snap.y), self.tick, self.ad.frame_count)
+        pushed = self.gates.confirmed(self.ad.frame_count)
+        if pushed is not None:
+            self.gate_lock(pushed["exit"], pushed["badges"])
+
+    @staticmethod
+    def gate_exit(target: Target | None, key: MapKey) -> tuple[Any, ...] | None:
+        """The exit a target heads for (what a guard can lock): a warp, a connection or the map frontier."""
+        if target is None:
+            return None
+        if target.kind == "route" and target.via is not None:
+            return tuple(target.via)
+        if target.key[0] in ("warp", "conn"):
+            return tuple(target.key)
+        if target.kind == "coverage":
+            return ("coverage", key)
+        return None
+
+    def gate_lock(self, exit_key: tuple[Any, ...], badges: int) -> None:
+        if not self.gates.lock(exit_key, badges):
+            return
+        self.stats["gate_locks"] = self.stats.get("gate_locks", 0) + 1
+        where = self.ad.map_name(exit_key[1]) if len(exit_key) > 1 else "?"
+        self.log(f"{where}: un guardia nos devolvio con {badges} medallas; salida {exit_key[0]} "
+                 f"{exit_key[2] if len(exit_key) > 2 else ''} bloqueada hasta la siguiente medalla")
+        self.stuck_events.append({"kind": "gate", "frame": self.ad.frame_count, "exit": str(exit_key),
+                                  "badges": badges})
+        self.target = None
 
     def note_transition(self, transition: tuple[Any, ...], src: MapKey, dest: MapKey) -> None:
         """Map-level cycle detection: A->B->A->B... with no progress means both exits are a trap."""
@@ -1265,6 +1316,8 @@ class UniversalAgent:
                                       goals=dict(stands), interact=True, npc=npc.index))
         for (wx, wy), dest in memory.warps.items():
             used = (wx, wy) in memory.warps_used
+            if self.gates.is_locked(("warp", info.key, (wx, wy)), snap.badges):
+                continue
             if dest is not None and not used:
                 # The door we arrived through leads back where we came from: nothing to discover.
                 arrived = memory.arrivals.get(f"warp:{dest[0]}.{dest[1]}")
@@ -1280,7 +1333,8 @@ class UniversalAgent:
                               value=value * (0.3 if heal_mode or errand else 1),
                               goals={(wx, wy): None}))
         for direction, dest in memory.connections.items():
-            if direction in memory.connections_used:
+            if direction in memory.connections_used or self.gates.is_locked(("conn", info.key, direction),
+                                                                            snap.badges):
                 continue
             unvisited = self.world.mem(dest).visits == 0
             cells = self.world.crossing_goals(info, direction)  # type: ignore[arg-type]
@@ -1334,7 +1388,7 @@ class UniversalAgent:
                               goals={c: None for c in memory.grass}))
         unvisited_cells = [(int(x), int(y)) for y, x in zip(*np.isin(info.grid, list(PASSABLE)).nonzero())
                            if (int(x), int(y)) not in memory.visited]
-        if unvisited_cells:
+        if unvisited_cells and not self.gates.is_locked(("coverage", info.key), snap.badges):
             if len(unvisited_cells) > 600:
                 unvisited_cells = self.rng.sample(unvisited_cells, 600)
             out.append(Target(key=("coverage", info.key), kind="coverage",
@@ -1366,12 +1420,14 @@ class UniversalAgent:
                 importance = 1.0 + min(3.0, memory.talk_gain.get(index, 0.0)) + min(2.0, 0.2 * memory.story)
                 best = max(best, kb.target_value("retalk") * importance * self.return_boost(key))
         for cell, dest in memory.warps.items():
-            if cell not in memory.warps_used and dest is None and not self.is_tabu(("warp", key, cell)):
+            if (cell not in memory.warps_used and dest is None and not self.is_tabu(("warp", key, cell))
+                    and not self.gates.is_locked(("warp", key, cell), self.cur_badges)):
                 best = max(best, kb.target_value("new_map"))
         if train and memory.grass:
             best = max(best, 2.0)
-        if memory.visited and memory.walkable and len(memory.visited) < 0.5 * memory.walkable \
-                and not self.is_tabu(("coverage", key)):
+        if (memory.visited and memory.walkable and len(memory.visited) < 0.5 * memory.walkable
+                and not self.is_tabu(("coverage", key))
+                and not self.gates.is_locked(("coverage", key), self.cur_badges)):
             best = max(best, kb.target_value("coverage"))
         return best
 
@@ -1420,10 +1476,12 @@ class UniversalAgent:
                 continue
             if self.is_tabu(("warp", info.key, via[1]) if via[0] == "warp" else ("conn", info.key, via[1])):
                 continue
+            kind, data = via
+            if self.gates.is_locked((kind, info.key, data), snap.badges):
+                continue  # that door turned us away already: wait for the next badge
             value = self.map_pending_value(key, heal_mode, train, probe)
             if value <= 0:
                 continue
-            kind, data = via
             if kind == "warp":
                 goals: dict[Cell, Direction | None] = {data: None}
             else:
@@ -1634,12 +1692,13 @@ class UniversalAgent:
         self.target = None
         self.plan = None
         self.prev = None
+        self.gates.cancel()
         return True
 
     # ================================================================== persistence / reporting
     MEMORY_FIELDS = ("world", "tick", "heal_spots", "milestones", "flags", "return_mode", "unresolved_quest",
                      "stats", "timeline", "progress", "progress_events", "train_level", "stuck_log",
-                     "stuck_events", "tabu", "fail_count", "gyms_cleared", "gym_locked", "gym_need")
+                     "stuck_events", "tabu", "fail_count", "gyms_cleared", "gym_locked", "gym_need", "gates")
 
     def save_state_file(self, name: str) -> None:
         """Savestate plus the agent's memory (map graph, heal spots, quests) so a run can resume as itself."""
