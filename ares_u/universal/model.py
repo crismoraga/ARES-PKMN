@@ -106,6 +106,9 @@ class MapInfo:
     tileset: int = 0
     outdoor: bool = False
     name: str = ""
+    # Gen 2 hop tiles (ledges) can be walked onto from the side (Route 30: the only way north crosses a
+    # ledge row sideways); in Gen 1 they are walls except for the hop itself.
+    ledge_sideways: bool = False
 
     def inside(self, x: int, y: int) -> bool:
         return 0 <= x < self.width and 0 <= y < self.height

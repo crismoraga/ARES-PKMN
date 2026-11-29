@@ -462,7 +462,7 @@ class Gen2Adapter(GameAdapter):
         outdoor = environment in OUTDOOR_ENVIRONMENTS
         return MapInfo(key=key, width=width, height=height, grid=grid, warps=warps, connections=connections,
                        signs=signs, tileset=self.ram8("wMapTileset"), outdoor=outdoor,
-                       name=self.map_name(key))
+                       name=self.map_name(key), ledge_sideways=True)
 
     def npcs(self) -> list[Npc]:
         out = []

@@ -51,6 +51,7 @@ GYM_RETALK_TICKS = 800   # a gym trainer already talked to can be challenged aga
 GYM_HEAL_FRACTION = 0.8  # enter a gym only with the team (nearly) healed
 GYM_NEAR_COST = 60       # ...when the gym (and a healer) is at most this route cost away (25 per map hop)
 FROZEN_WALKS = 8         # blocked walks from one cell (all four directions) = controls held by a script
+HEAL_TALK_TICKS = 240    # a Gen 2 nurse needs ~90 ticks of dialog and jingle between 'yes' and the full team
 LOW_PP_FRACTION = 0.15   # damaging-move PP left below which the team needs a Pokemon Center
 
 
@@ -70,6 +71,11 @@ def attack_pp_fraction(party: "tuple[MonInfo, ...] | list[MonInfo]") -> float:
                 left += move.pp
                 total += move.max_pp
     return left / total if total else 1.0
+
+
+def pp_restored(before: "tuple[MonInfo, ...] | list[MonInfo]", after: "tuple[MonInfo, ...] | list[MonInfo]") -> bool:
+    """The damaging-move PP jumped back up (a Pokemon Center visit with full HP: nothing else shows it)."""
+    return attack_pp_fraction(after) - attack_pp_fraction(before) > 0.3
 
 
 class UniversalAgent:
@@ -112,6 +118,7 @@ class UniversalAgent:
         self.goal = "Comenzar"
         self.last_walk: tuple[MapKey, Cell, Direction, int] | None = None
         self.last_talk: dict[str, Any] | None = None
+        self.last_battle_tick = -1
         self.recent_lines: deque[str] = deque(maxlen=12)
         self.screen_sig = b""
         self.static_ticks = 0
@@ -298,8 +305,8 @@ class UniversalAgent:
             if new.species_id == old.species_id and new.level > old.level:
                 self.gain("level", 1, snap, f"{new.name} sube a nv{new.level}")
         if (snap.battle is None and prev.battle is None and snap.party and len(snap.party) == len(prev.party)
-                and snap.party_hp_fraction >= 0.999 and prev.party_hp_fraction < 0.98
-                and all(m.hp == m.max_hp for m in snap.party)):
+                and snap.party_hp_fraction >= 0.999 and all(m.hp == m.max_hp for m in snap.party)
+                and (prev.party_hp_fraction < 0.98 or pp_restored(prev.party, snap.party))):
             self.on_heal(prev, snap)
         if snap.battle is not None and self.battle is None:
             self.on_battle_start(snap)
@@ -377,6 +384,11 @@ class UniversalAgent:
             if transition is not None:
                 self.note_transition(transition, prev.map, snap.map)
         self.entry = f"{transition[0]}:{prev.map[0]}.{prev.map[1]}" if transition is not None else None
+        if transition is not None:
+            # The door worked: pushes spent on it (a mat entered sideways needs one extra push each
+            # visit) must not pile up over 100 visits into a bogus "cannot use" that tabus the only exit.
+            self.push_tries.pop(transition, None)
+            self.fail_count.pop(transition, None)
         self.visit_links = {}
         self.stats["maps"] = len(self.world.visited_maps)
         # Travel plan: a multi-map trip keeps its destination across intermediate maps (hysteresis),
@@ -406,6 +418,9 @@ class UniversalAgent:
             walk = self.last_walk
             if walk is not None and walk[0] == snap.map:
                 talked = self.last_talk is not None and self.last_talk["tick"] >= walk[3]
+                # A battle since that step explains the text box (the 'gained N EXP' lines after a wild
+                # fight): it is not a guard turning the player back. This falsely locked Route 30's way home.
+                talked = talked or self.last_battle_tick >= walk[3]
                 self.gates.dialog_started(snap.map, walk[1], walk[2], self.tick, snap.badges, walk[3], talked,
                                           self.gate_exit(self.target, snap.map))
         elif snap.mode == "overworld" and not snap.joy_locked and self.gates.pending is not None:
@@ -427,8 +442,22 @@ class UniversalAgent:
             return ("coverage", key)
         return None
 
+    def crossed_before(self, exit_key: tuple[Any, ...]) -> bool:
+        """The warp / connection was already used successfully: badges only ever open doors, so a text
+        box on the way is a cutscene or an NPC, not a guard (Cherrygrove -> Route 30 was locked that way)."""
+        if len(exit_key) < 3:
+            return False
+        memory = self.world.maps.get(exit_key[1])
+        if memory is None:
+            return False
+        if exit_key[0] == "warp":
+            return exit_key[2] in memory.warps_used
+        if exit_key[0] == "conn":
+            return exit_key[2] in memory.connections_used
+        return False
+
     def gate_lock(self, exit_key: tuple[Any, ...], badges: int) -> None:
-        if self.gates.is_locked(exit_key, badges):
+        if self.gates.is_locked(exit_key, badges) or self.crossed_before(exit_key):
             return
         if not self.gates.strike(exit_key, badges):
             self.log(f"{self.ad.map_name(exit_key[1]) if len(exit_key) > 1 else '?'}: posible guardia en "
@@ -469,7 +498,8 @@ class UniversalAgent:
         if prev.able_count == 0 or self.flags.intersection({"blackout_pending"}):
             via = "blackout"
             self.flags.discard("blackout_pending")
-        elif self.last_talk is not None and self.tick - self.last_talk["tick"] < 80:
+        elif (self.last_talk is not None and self.tick - self.last_talk["tick"] < HEAL_TALK_TICKS
+              and self.last_talk["map"] == snap.map):
             via = "talk"
             spot = dict(self.last_talk)
         self.stats["heals"] += 1
@@ -717,6 +747,7 @@ class UniversalAgent:
     # ================================================================== battle
     def on_battle_start(self, snap: Snapshot) -> None:
         assert snap.battle is not None
+        self.last_battle_tick = self.tick
         self.stats["battles"] += 1
         enemy = snap.battle.enemy
         self.battle = {"kind": snap.battle.kind, "start_tick": self.tick, "start_frame": self.ad.frame_count,
@@ -732,6 +763,7 @@ class UniversalAgent:
     def on_battle_end(self, prev: Snapshot, snap: Snapshot) -> None:
         battle = self.battle
         self.battle = None
+        self.last_battle_tick = self.tick
         if battle is None:
             return
         if self.pending_probe is not None and self.pending_probe.get("expected") in (None, "run"):
@@ -1216,7 +1248,8 @@ class UniversalAgent:
         memory = self.world.observe(info, npcs, snap.x, snap.y)
         if self.anti_stuck(snap, info):
             return
-        npc_cells = {(n.x, n.y) for n in npcs} | self.world.fogged_npc_cells(info.key, npcs)
+        walkers = self.world.wanderers(info.key)
+        npc_cells = {(n.x, n.y) for n in npcs if n.index not in walkers} | self.world.fogged_npc_cells(info.key, npcs)
         blocked = (self.world.blocked_cells(info.key) | npc_cells) - {cell}
         targets = self.local_targets(snap, info, npcs)
         goals: set[Cell] = set()
@@ -1498,8 +1531,10 @@ class UniversalAgent:
                 self.world.note_link(info.key, entry, hop, True)
                 self.visit_links[hop] = True
             elif not reach and hop not in self.visit_links and settled:
-                self.world.note_link(info.key, entry, hop, False)  # once per visit: NPCs move away
                 self.visit_links[hop] = False
+                if self.fog_only_block(info, snap, goals):
+                    continue  # remembered (maybe stale) NPCs close the way, not a wall: learn nothing
+                self.world.note_link(info.key, entry, hop, False)  # once per visit: NPCs move away
                 if self.world.link_blocked(info.key, entry, hop):
                     self.log(f"{self.ad.map_name(info.key)}: salida {hop[0]} {hop[1]} inalcanzable desde esta entrada")
             if not reach:
@@ -1522,6 +1557,18 @@ class UniversalAgent:
                                 via=("warp", info.key, data) if kind == "warp" else ("conn", info.key, data))
                 best = (score, target, goal)
         return best
+
+    def fog_only_block(self, info: MapInfo, snap: Snapshot, goals: dict[Cell, Direction | None]) -> bool:
+        """True when ``goals`` are reachable once the remembered-but-unlisted (fogged) NPCs are ignored.
+
+        A ghost left in the fog memory (an emote bubble, a trainer that walked off) must not teach the
+        link graph that an exit is walled off: Route 30 -> Route 31 was written off that way."""
+        cell = (snap.x, snap.y)
+        walkers = self.world.wanderers(info.key)
+        blocked = (self.world.blocked_cells(info.key) | {(n.x, n.y) for n in self.ad.npcs()
+                                                            if n.index not in walkers}) - {cell}
+        dist, _ = bfs(info, cell, blocked, set(goals))
+        return any(c in dist for c in goals)
 
     def execute(self, target: Target, goal: Cell, snap: Snapshot, info: MapInfo) -> None:
         direction = target.goals.get(goal)
@@ -1619,6 +1666,12 @@ class UniversalAgent:
         self.do_walk(direction, snap, info)
 
     # ================================================================== anti-stuck
+    def note_blind_talk(self, info: MapInfo, snap: Snapshot, direction: Direction) -> None:
+        """An anti-stuck 'interact around' opened a dialog: remember it like a planned talk, so a heal
+        that follows (the nurse behind the counter) is learned as a heal spot instead of 'other'."""
+        self.last_talk = {"map": info.key, "npc": None, "cell": (snap.x, snap.y), "dir": direction,
+                          "tick": self.tick}
+
     def anti_stuck(self, snap: Snapshot, info: MapInfo) -> bool:
         if self.frozen[1] >= FROZEN_WALKS and len(self.frozen[2]) == len(DIRECTIONS):
             # Every direction refused from the same cell: a script holds the player (choose a
@@ -1630,6 +1683,7 @@ class UniversalAgent:
                 self.ad.face_and_press(direction)
                 self.ad.wait(12)
                 if self.ad.dialog_open() or self.ad.in_battle():
+                    self.note_blind_talk(info, snap, direction)
                     return True
             self.ad.press("B", 4, 8)
             return True
@@ -1661,6 +1715,7 @@ class UniversalAgent:
                 self.ad.face_and_press(direction)
                 self.ad.wait(10)
                 if self.ad.dialog_open() or self.ad.in_battle():
+                    self.note_blind_talk(info, snap, direction)
                     return True
             for _ in range(24):
                 self.ad.walk(self.rng.choice(DIRECTIONS))

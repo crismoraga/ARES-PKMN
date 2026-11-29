@@ -19,6 +19,7 @@ from .model import (DELTAS, DIRECTIONS, GRASS, LEDGE_DIRECTION, OPPOSITE, WARP_C
 Cell = tuple[int, int]
 PASSABLE = frozenset({1, 4})          # FLOOR, GRASS: cells a path may cross
 FOG_RANGE_X, FOG_RANGE_Y = 4, 3       # an unlisted npc this close to the player is really gone
+FOG_TTL = 300                         # ticks a remembered npc keeps blocking its cell without being seen again
 EDGE_DIRS: dict[Direction, str] ={"up": "north", "down": "south", "left": "west", "right": "east"}
 
 
@@ -67,6 +68,8 @@ class MapMemory:
     counter_npcs: set[int] = field(default_factory=set)        # npcs served across a counter (clerk, nurse)
     heal_probed: dict[int, int] = field(default_factory=dict)  # npc -> tick of the last 'can you heal?' talk
     fog_npcs: dict[int, Cell] = field(default_factory=dict)    # standing npcs last seen (out of the object list now)
+    fog_seen: dict[int, int] = field(default_factory=dict)     # npc -> tick it was last seen standing there
+    moves: dict[int, int] = field(default_factory=dict)        # npc -> times seen at a different cell than before
 
     def to_json(self) -> dict[str, Any]:
         return {"name": self.name, "visits": self.visits, "visited": len(self.visited),
@@ -100,13 +103,17 @@ def bfs(info: MapInfo, start: Cell, blocked: set[Cell], goals: set[Cell] | None 
             klass = int(grid[ny, nx])
             target = (nx, ny)
             if klass in LEDGE_DIRECTION:
-                if LEDGE_DIRECTION[klass] != direction:
-                    continue
-                target = (nx + dx, ny + dy)
-                if not (0 <= target[0] < width and 0 <= target[1] < height):
-                    continue
-                if int(grid[target[1], target[0]]) not in PASSABLE:
-                    continue
+                ledge = LEDGE_DIRECTION[klass]
+                if ledge != direction:
+                    # Gen 2: a hop tile is an ordinary cell for sideways moves (never against the hop).
+                    if not info.ledge_sideways or direction == OPPOSITE[ledge]:
+                        continue
+                else:
+                    target = (nx + dx, ny + dy)
+                    if not (0 <= target[0] < width and 0 <= target[1] < height):
+                        continue
+                    if int(grid[target[1], target[0]]) not in PASSABLE:
+                        continue
             elif klass not in PASSABLE and target not in goals:
                 continue
             if target in blocked or target in dist:
@@ -201,13 +208,20 @@ class World:
         memory.warps = {(w.x, w.y): memory.warps_used.get((w.x, w.y), w.dest_map) for w in info.warps}
         memory.connections = {c.direction: c.dest_map for c in info.connections}
         memory.signs.update(info.signs)
+        before = {index: (v[0], v[1]) for index, v in memory.npcs.items()}
+        moves = getattr(memory, "moves", None)
+        if moves is None:
+            moves = memory.moves = {}  # memory pickled before this field existed
         for npc in npcs:
+            if before.get(npc.index, (npc.x, npc.y)) != (npc.x, npc.y):
+                moves[npc.index] = moves.get(npc.index, 0) + 1
             memory.npcs[npc.index] = (npc.x, npc.y, npc.sprite, npc.is_item)
-        self.remember_static_npcs(memory, npcs, x, y)
+        self.remember_static_npcs(memory, npcs, x, y, self.tick, before)
         return memory
 
     @staticmethod
-    def remember_static_npcs(memory: MapMemory, npcs: list[Npc], x: int, y: int) -> None:
+    def remember_static_npcs(memory: MapMemory, npcs: list[Npc], x: int, y: int, tick: int = 0,
+                             before: dict[int, Cell] | None = None) -> None:
         """Keep the cells of standing NPCs that scrolled out of the object list.
 
         Gen 2 only keeps the objects near the camera alive: an attendant guarding a door 8 cells away
@@ -217,22 +231,39 @@ class World:
         fog: dict[int, Cell] | None = getattr(memory, "fog_npcs", None)
         if fog is None:
             fog = memory.fog_npcs = {}  # memory pickled before this field existed
+        seen: dict[int, int] | None = getattr(memory, "fog_seen", None)
+        if seen is None:
+            seen = memory.fog_seen = {}
         listed = set()
         for npc in npcs:
             listed.add(npc.index)
-            if npc.moving:
+            # A trainer walking up to the player is 'standing' by its movement type: a position that
+            # changed since the last look means it is walking, and the cells it crosses are no obstacle
+            # (those ghosts closed the one-wide Route 30 corridor from afar).
+            walking = npc.moving or (before is not None and before.get(npc.index, (npc.x, npc.y)) != (npc.x, npc.y))
+            if walking:
                 fog.pop(npc.index, None)
             else:
                 fog[npc.index] = (npc.x, npc.y)
+                seen[npc.index] = tick
         for index, (nx, ny) in list(fog.items()):
             if index not in listed and abs(nx - x) <= FOG_RANGE_X and abs(ny - y) <= FOG_RANGE_Y:
                 del fog[index]  # in plain sight and gone: it moved away
 
+    def wanderers(self, key: MapKey) -> set[int]:
+        """Npcs seen at different cells more than once: they walk around, so the cell one stands on now
+        is no lasting obstacle (a youngster pacing in front of Route 30's one-wide corridor made the
+        way north 'unreachable' every other tick, and the planner gave up on it)."""
+        return {index for index, count in (getattr(self.mem(key), "moves", None) or {}).items() if count >= 2}
+
     def fogged_npc_cells(self, key: MapKey, npcs: list[Npc]) -> set[Cell]:
         """Cells of remembered standing NPCs that are not in the current object list."""
-        fog: dict[int, Cell] = getattr(self.mem(key), "fog_npcs", None) or {}
+        memory = self.mem(key)
+        fog: dict[int, Cell] = getattr(memory, "fog_npcs", None) or {}
+        seen: dict[int, int] = getattr(memory, "fog_seen", None) or {}
         listed = {npc.index for npc in npcs}
-        return {cell for index, cell in fog.items() if index not in listed}
+        return {cell for index, cell in fog.items()
+                if index not in listed and self.tick - seen.get(index, self.tick) <= FOG_TTL}
 
     def record_warp(self, src: MapKey, cell: Cell, dest: MapKey, arrival: Cell) -> None:
         memory = self.mem(src)
@@ -287,7 +318,9 @@ class World:
         if entry is None:
             return False
         counts = getattr(self, "links", {}).get((key, entry, via))
-        return counts is not None and counts[0] == 0 and counts[1] >= 3
+        # Never (or almost never) reachable from here: one lucky success among dozens of failures (an
+        # attendant that stepped aside once) must not keep a Pokemon Center 2F door in the plan forever.
+        return counts is not None and counts[1] >= 3 and counts[1] > 5 * counts[0]
 
     def route(self, start: MapKey, hop_cost: float = 25.0, entry: str | None = None
               ) -> dict[MapKey, tuple[float, tuple[str, Any] | None]]:
