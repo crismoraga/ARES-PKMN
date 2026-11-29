@@ -21,6 +21,7 @@ from core.navigation.source_data import ROOT, MapKey, SourceMapCatalog, load_map
 from core.navigation.constrained_astar import GbaConstrainedAStar, Matrix
 from core.navigation.puzzles import plan_sootopolis_ice_commands, plan_strength_commands
 from core.navigation.warp_topology import HierarchicalWarpGraph
+from core.pc_storage import stored_species
 from core.planner.readiness import FAR_RESTORE_CAVE_MAPS, FAR_RESTORE_TRIP, LOW_PP_FRACTION, CampaignPreparationPolicy, best_attack_pp
 from core.shopping import healing_stock, read_money, shopping_need
 
@@ -54,7 +55,9 @@ class CompletionPredicate:
         if self.kind == "item":
             return bridge.get_inventory().get(self.identifier, 0) >= self.value
         if self.kind == "party_species":
-            return any(int(mon["species"]) == self.identifier for mon in party)
+            # A full party sends gifts to the PC, with the same completion flag.
+            return (any(int(mon["species"]) == self.identifier for mon in party)
+                    or self.identifier in stored_species(bridge))
         coords = bridge.get_player_coords_and_map()
         return (coords["map_group"], coords["map_num"]) == (self.identifier, self.value)
 
