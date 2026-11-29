@@ -1999,6 +1999,24 @@ class AresAutonomousOrchestrator:
                                    actor_graphics=None if actor is None else int(actor.graphicsId))
         return keys
 
+    def _book_milestones(self, completed: frozenset[str], directive: Mapping[str, Any]) -> None:
+        """Credit newly observed milestones and note the directive's objective change."""
+        newly_completed = completed - set(self.metrics.completed_milestones)
+        if newly_completed:
+            # Story progress: earlier identical-stall history no longer applies.
+            self._stall_memory.clear()
+            self._rewind_memory.clear()
+        for task in self.planner.campaign_dag:
+            if task.milestone_id in newly_completed:
+                self.metrics.completed_milestones.append(task.milestone_id)
+                self._record("milestone_observed", milestone=task.milestone_id)
+        if newly_completed and self.checkpoint_dir is not None:
+            self.save_checkpoint("milestone")
+        milestone = str(directive.get("milestone", ""))
+        if milestone != self._last_milestone:
+            self._last_milestone = milestone
+            self._last_progress_frame = self.bridge.frame_count
+
     def _execute_overworld_cycle(self) -> None:
         if self.native:
             # Every overworld frame, including script frames: a guard walking the
@@ -2146,6 +2164,10 @@ class AresAutonomousOrchestrator:
             elif directive.get("mode") != "SHOP" and self.mart.need is not None and not self._shopping:
                 self.mart.reset()
             self.planner.wants_balls = len([mon for mon in party if not mon.get("is_egg", False)]) < 6
+        # Before any early return below: a blocked TEACH_FIELD_MOVE directive is the
+        # normal state right after a boss (Sabrina -> Surf for the Mansion), and
+        # skipping this left the finished boss uncredited for the whole stall.
+        self._book_milestones(completed, directive)
         if self.field is not None:
             self.field.menu_choice = int(directive.get("menu_choice", 0))
             if directive.get("mode") == "TEACH_FIELD_MOVE":
@@ -2167,21 +2189,6 @@ class AresAutonomousOrchestrator:
                 directive["dest"] = (int(entry["map_group"]), int(entry["map_num"]), tuple(entry["coords"]))
                 directive["training_route"] = ranked.route.name
                 directive["training_score"] = ranked.risk_adjusted_score
-        newly_completed = completed - set(self.metrics.completed_milestones)
-        if newly_completed:
-            # Story progress: earlier identical-stall history no longer applies.
-            self._stall_memory.clear()
-            self._rewind_memory.clear()
-        for task in self.planner.campaign_dag:
-            if task.milestone_id in newly_completed:
-                self.metrics.completed_milestones.append(task.milestone_id)
-                self._record("milestone_observed", milestone=task.milestone_id)
-        if newly_completed and self.checkpoint_dir is not None:
-            self.save_checkpoint("milestone")
-        milestone = str(directive.get("milestone", ""))
-        if milestone != self._last_milestone:
-            self._last_milestone = milestone
-            self._last_progress_frame = self.bridge.frame_count
         if directive.get("mode") == "POSTGAME_COMPLETE":
             return
         coords = self.bridge.get_player_coords_and_map()
