@@ -34,7 +34,7 @@ from .adapter import GameAdapter
 from .gates import GateTracker
 from .knowledge import KnowledgeBase, words
 from .model import DELTAS, DIRECTIONS, Direction, MapInfo, MapKey, MenuInfo, MonInfo, MoveInfo, Npc, Snapshot
-from .world import PASSABLE, Cell, Target, World, bfs, edge_cells, first_step, interaction_cells
+from .world import PASSABLE, Cell, Target, World, bfs, blocking_npc, edge_cells, first_step, interaction_cells
 
 STRONG = {"event": 1.0, "new_map": 1.0, "party": 3.0, "item": 2.0, "badge": 10.0, "win": 0.5, "level": 0.3,
           "heal": 0.2}
@@ -52,6 +52,9 @@ GYM_HEAL_FRACTION = 0.8  # enter a gym only with the team (nearly) healed
 GYM_NEAR_COST = 60       # ...when the gym (and a healer) is at most this route cost away (25 per map hop)
 FROZEN_WALKS = 8         # blocked walks from one cell (all four directions) = controls held by a script
 HEAL_TALK_TICKS = 240    # a Gen 2 nurse needs ~90 ticks of dialog and jingle between 'yes' and the full team
+UNBLOCK_RETALKS = 4      # talks to an NPC that is the only blocker of an exit before waiting for it to move
+UNBLOCK_WAIT_FRAMES = 360  # then wait this long (scripted movement), talk once more and give up
+UNBLOCK_TABU = 4000      # ticks a blocker that never moved is left alone
 LOW_PP_FRACTION = 0.15   # damaging-move PP left below which the team needs a Pokemon Center
 
 
@@ -174,6 +177,8 @@ class UniversalAgent:
         self.timeline: list[dict[str, Any]] = []
         self.settle_until = 0
         self.target_ticks = 0
+        self.unblock: dict[tuple[MapKey, int], dict[str, Any]] = {}   # (map, npc) -> talks/wait state
+        self.unreached_exits: list[dict[Cell, Direction | None]] = []  # goals of wanted exits no path reaches
 
     # ================================================================== infrastructure
     def log(self, text: str) -> None:
@@ -1277,6 +1282,16 @@ class UniversalAgent:
         remote = self.remote_target(snap, info, dist)
         if remote is not None and remote[0] > best_score:
             best_score, best, best_goal = remote
+        blocker = self.blocker_target(info, npcs, cell, targets, dist)
+        if blocker is not None:
+            reach = [(dist[c], c) for c in blocker.goals if c in dist]
+            if reach:
+                d, goal = min(reach)
+                score = blocker.value / (1.0 + d / 30.0)
+                if self.target is not None and blocker.key == self.target.key:
+                    score *= 1.4
+                if score > best_score:
+                    best_score, best, best_goal = score, blocker, goal
         if best is None or best_goal is None:
             self.goal = "Explorar al azar (sin objetivos alcanzables)"
             self.random_step(snap, info)
@@ -1306,6 +1321,90 @@ class UniversalAgent:
             self.execute(best, best_goal, snap, info)
             return
         self.do_walk(direction, snap, info, best)
+
+    def blocker_target(self, info: MapInfo, npcs: list[Npc], cell: Cell, targets: list[Target],
+                       dist: dict[Cell, int]) -> Target | None:
+        """A standing NPC that is the only thing between the player and a wanted, unreached exit.
+
+        Talking to it once ('talked') is not the end: a column of trainers in a one-wide corridor
+        (Route 30) lets you pass only after their dialogs / battles, so it becomes a target again."""
+        goals: set[Cell] = set()
+        for target in targets:
+            if (target.kind == "new_map" and target.key[0] in ("warp", "conn") and not self.is_tabu(target.key)
+                    and not any(c in dist for c in target.goals)):
+                goals.update(target.goals)
+        for exit_goals in self.unreached_exits:
+            if not any(c in dist for c in exit_goals):
+                goals.update(exit_goals)
+        if not goals:
+            return None
+        walkers = self.world.wanderers(info.key)
+        npc_cells: dict[Cell, int] = {c: -1 for c in self.world.fogged_npc_cells(info.key, npcs)}
+        npc_cells.update({(n.x, n.y): n.index for n in npcs if n.index not in walkers})
+        index = blocking_npc(info, cell, self.world.blocked_cells(info.key), npc_cells, goals)
+        if index is None or self.is_tabu(("unblock", info.key, index)):
+            return None
+        npc = next((n for n in npcs if n.index == index), None)
+        if npc is None:
+            return None
+        state = self.unblock.setdefault((info.key, index), {"tries": 0, "waited": False, "pos": (npc.x, npc.y),
+                                                            "sig": None, "total": 0})
+        crowd = tuple(sorted((n.index, n.x, n.y) for n in npcs if n.index not in walkers and n.index != index))
+        scene = state.get("sig") not in (None, crowd) and state.get("total", 0) < 3 * UNBLOCK_RETALKS
+        if state["pos"] != (npc.x, npc.y) or scene:
+            # It stepped aside, or the rest of a scripted column moved: the way may be opening up.
+            state.update(tries=0, waited=False, pos=(npc.x, npc.y))
+        state["sig"] = crowd
+        stands = interaction_cells(info, npc.x, npc.y, counters=False)
+        if not stands:
+            return None
+        return Target(key=("unblock", info.key, index), kind="unblock", value=self.kb.target_value("new_map"),
+                      goals=dict(stands), interact=True, npc=index,
+                      label=f"Despejar el paso: hablar con el NPC {index} que bloquea la salida")
+
+    def note_unblock(self, info: MapInfo, target: Target) -> bool:
+        """Before talking to a blocker; False = a wait for scripted movement was spent instead."""
+        assert target.npc is not None
+        state = self.unblock.setdefault((info.key, target.npc), {"tries": 0, "waited": False, "pos": None})
+        if state["tries"] >= UNBLOCK_RETALKS and not state["waited"]:
+            state["waited"] = True
+            self.log(f"NPC {target.npc} sigue bloqueando la salida tras {state['tries']} charlas: esperando "
+                     f"{UNBLOCK_WAIT_FRAMES} frames por si se mueve")
+            for _ in range(UNBLOCK_WAIT_FRAMES // 60):
+                self.ad.wait(60)
+                if self.ad.dialog_open() or self.ad.in_battle():
+                    break
+            return False
+        return True
+
+    def after_unblock_talk(self, info: MapInfo, target: Target) -> None:
+        assert target.npc is not None
+        state = self.unblock.setdefault((info.key, target.npc), {"tries": 0, "waited": False, "pos": None})
+        state["tries"] += 1
+        state["total"] = state.get("total", 0) + 1
+        if state["waited"] and state["tries"] > UNBLOCK_RETALKS:
+            self.log(f"NPC {target.npc} no se aparta: se deja en paz {UNBLOCK_TABU} ticks")
+            self.set_tabu(target.key, UNBLOCK_TABU)
+            self.unblock.pop((info.key, target.npc), None)
+            self.story_detour(info)
+
+    def story_detour(self, info: MapInfo) -> None:
+        """A scripted blocker that never moves is a story gate: go where the story has pending work.
+
+        (Route 30's column of kids only leaves once Elm's lab has been visited again.)"""
+        if self.plan is not None:
+            return
+        best: tuple[float, MapKey] | None = None
+        for key, memory in self.world.maps.items():
+            if key == info.key or memory.visits == 0 or memory.story <= 0:
+                continue
+            if self.map_pending_value(key, False, False) <= 0:
+                continue
+            if best is None or memory.story > best[0]:
+                best = (memory.story, key)
+        if best is not None:
+            self.plan = {"dest": best[1], "since": self.tick, "locked": True}
+            self.log(f"Salida bloqueada por una escena: se vuelve a {self.ad.map_name(best[1])} (historia)")
 
     def describe_goal(self, target: Target, info: MapInfo) -> str:
         kind = target.kind
@@ -1498,6 +1597,7 @@ class UniversalAgent:
         heal_mode = hurt and bool(self.heal_spots)
         probe = hurt and not self.heal_spots and any(m.counter_npcs for m in self.world.maps.values())
         train = self.train_level > 0 and not probe
+        self.unreached_exits = []
         best: tuple[float, Target, Cell] | None = None
         back_via = None  # first hop of the way back to the map we just came from
         if self.came_from is not None and self.came_from[0] in routes and self.tick - self.came_from[1] < BACKTRACK_TICKS:
@@ -1538,6 +1638,7 @@ class UniversalAgent:
                 if self.world.link_blocked(info.key, entry, hop):
                     self.log(f"{self.ad.map_name(info.key)}: salida {hop[0]} {hop[1]} inalcanzable desde esta entrada")
             if not reach:
+                self.unreached_exits.append(goals)
                 continue
             d, goal = min(reach)
             score = 0.6 * value / (1.0 + (d + cost) / 30.0)  # finish the local frontier first
@@ -1574,6 +1675,9 @@ class UniversalAgent:
         direction = target.goals.get(goal)
         memory = self.world.mem(info.key)
         if target.interact and direction is not None:
+            if target.kind == "unblock" and not self.note_unblock(info, target):
+                self.target = None  # waited for scripted movement: look at the corridor again
+                return
             self.ad.face_and_press(direction)
             opened = False
             for _ in range(4):  # Gen 2 script objects open their text box ~7 frames after A
@@ -1600,6 +1704,8 @@ class UniversalAgent:
                         memory.talked[target.npc] = self.progress_events
             if opened:
                 self.stats["talks"] += 1
+            if target.kind == "unblock":
+                self.after_unblock_talk(info, target)
             self.completed = (target.kind, self.tick)
             self.target = None
             return

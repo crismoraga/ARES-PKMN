@@ -124,6 +124,34 @@ def bfs(info: MapInfo, start: Cell, blocked: set[Cell], goals: set[Cell] | None 
     return dist, parent
 
 
+def blocking_npc(info: MapInfo, start: Cell, blocked: set[Cell], npc_cells: dict[Cell, int],
+                 goals: set[Cell]) -> int | None:
+    """Index of the NPC to deal with first when only NPCs keep the player from ``goals``.
+
+    ``blocked`` holds the walls/avoided cells, ``npc_cells`` maps the cells of standing NPCs to their
+    object index (a negative index = remembered ghost, nothing to talk to). None when ``goals`` are
+    reachable around the NPCs already, or unreachable even without them. Otherwise the first NPC met
+    on the shortest NPC-free path from ``start`` (a column of trainers in a one-wide corridor is
+    cleared from the near end)."""
+    if not goals:
+        return None
+    walls = blocked - {start}
+    with_npcs, _ = bfs(info, start, walls | (set(npc_cells) - {start}), goals)
+    if any(g in with_npcs for g in goals):
+        return None
+    dist, parent = bfs(info, start, walls, goals)
+    reach = [(dist[g], g) for g in goals if g in dist]
+    if not reach:
+        return None
+    cell = min(reach)[1]
+    first: int | None = None
+    while cell != start:
+        if cell in npc_cells:
+            first = npc_cells[cell]  # keep walking back: the one nearest to the start wins
+        cell = parent[cell][0]
+    return first if first is not None and first >= 0 else None
+
+
 def first_step(parent: dict[Cell, tuple[Cell, Direction]], start: Cell, goal: Cell) -> Direction | None:
     if goal == start:
         return None
