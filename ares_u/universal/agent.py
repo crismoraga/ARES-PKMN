@@ -70,6 +70,8 @@ AMNESTY_KEEP = 1500      # tabus with more ticks left than this are lifted by an
 FAIL_TABU_DOUBLINGS = 3  # a failing exit is tabu 3000 * 2^n ticks, n capped here (24000 at most)
 UNBLOCK_TABU = 4000      # ticks a blocker that never moved is left alone
 BLOCKER_GIVEUPS = 2      # give-ups on the same unmoved blocker (separate visits, same badge count) that close its exits
+RUN_FAIL_LIMIT = 2       # failed escapes ("No puedes huir!": Wrap/Mean Look) after which 'run' is not asked again...
+RUN_COOLDOWN_TURNS = 8   # ...for this many turns (the trap may wear off), so the fight (or a blackout) can end
 LOW_PP_FRACTION = 0.15   # damaging-move PP left below which the team needs a Pokemon Center
 PINGPONG_MAPS = 3        # the cycle detector fires for up to this many distinct maps (A<->B, or a hub A with two spokes)
 DEAD_ENTRIES = 40        # map entries with no new transition / story gain before a small region is judged a dead end
@@ -892,7 +894,7 @@ class UniversalAgent:
         self.battle = {"kind": snap.battle.kind, "start_tick": self.tick, "start_frame": self.ad.frame_count,
                        "enemy_levels": {enemy.level} if enemy else set(), "turns": 0, "choice": None,
                        "reason": "", "enemy_fainted": False, "caught": False, "ran": False, "eff": None,
-                       "enemies": [enemy.name] if enemy else []}
+                       "enemies": [enemy.name] if enemy else [], "run_failed": 0, "run_fail_turn": 0}
         self.turn_choice = None
         self.pending_attack = None
         self.attack_ctx = None
@@ -970,6 +972,10 @@ class UniversalAgent:
             if probe["left"] and kind == "main":
                 # Text and back to the same menu: the option tried to flee ("can't escape").
                 self.resolve_probe("run")
+                if self.battle is not None and getattr(self.turn_choice, "kind", "") == "run":
+                    self.battle["run_failed"] += 1
+                    self.battle["run_fail_turn"] = self.battle["turns"]
+                    self.log(f"No se pudo huir ({self.battle['run_failed']}): atrapado en el combate")
             elif self.tick - probe["tick"] < 30:
                 self.ad.wait(4)  # the selection is still being processed
                 return
@@ -1072,7 +1078,8 @@ class UniversalAgent:
             party[active] = me
         return BattleView(game=self.ad.key, generation=generation, me=me, enemy=mon_view(battle.enemy, True),
                           party=party, active_index=active, is_wild=battle.kind == "wild",
-                          can_switch=snap.able_count > 1, can_run=battle.kind == "wild", turn=self.battle["turns"]
+                          can_switch=snap.able_count > 1, can_run=battle.kind == "wild" and not self.run_blocked(),
+                          turn=self.battle["turns"]
                           if self.battle else 0)
 
     def load_brain(self) -> None:
@@ -1103,9 +1110,12 @@ class UniversalAgent:
         if self.brain is not None:
             try:
                 choice = self.brain.choose(self.battle_view(snap))
-                if choice.kind != "item" or self.can_use_items():
+                if choice.kind == "run" and self.run_blocked():
+                    self.stats["run_blocked"] = self.stats.get("run_blocked", 0) + 1  # own policy: fight on
+                elif choice.kind != "item" or self.can_use_items():
                     return choice
-                self.stats["brain_item_declined"] = self.stats.get("brain_item_declined", 0) + 1
+                else:
+                    self.stats["brain_item_declined"] = self.stats.get("brain_item_declined", 0) + 1
             except Exception as exc:  # noqa: BLE001 - fall back to the own policy
                 self.stats["brain_errors"] = self.stats.get("brain_errors", 0) + 1
                 if self.stats["brain_errors"] <= 5:
@@ -1132,7 +1142,8 @@ class UniversalAgent:
                 best, best_value, best_eff = index, value, eff
         if best_value < 0:
             return BrainChoice(kind="move", index=0, reason="Sin PP: forcejeo", scores=scores)
-        if battle.kind == "wild" and me.hp_fraction < 0.2 and snap.able_count <= 1 and self.need_heal(snap):
+        if (battle.kind == "wild" and me.hp_fraction < 0.2 and snap.able_count <= 1 and not self.run_blocked()
+                and self.need_heal(snap)):
             return BrainChoice(kind="run", index=0, reason="Salvaje y PS muy bajos: huir para curar", scores=scores)
         move = me.moves[best]
         eff_word = {0.0: "sin efecto", 0.5: "poco eficaz", 0.25: "muy poco eficaz", 2.0: "super eficaz",
@@ -1142,6 +1153,13 @@ class UniversalAgent:
 
     def can_use_items(self) -> bool:
         return False
+
+    def run_blocked(self) -> bool:
+        """Fleeing just failed repeatedly ("No puedes huir!": the foe traps us): fight on for a while instead of
+        asking for 'run' every turn, which looped for 15M frames in one battle and never reached the healer."""
+        battle = self.battle
+        return (battle is not None and battle.get("run_failed", 0) >= RUN_FAIL_LIMIT
+                and battle["turns"] - battle.get("run_fail_turn", 0) < RUN_COOLDOWN_TURNS)
 
     def battle_main(self, snap: Snapshot, menu: MenuInfo) -> None:
         if self.battle is not None:
