@@ -147,6 +147,29 @@ class GbaConstrainedAStar:
             return tile
         return None
 
+    # Water a surfing avatar may cross (pond, semi-deep, deep, Sootopolis deep, ocean).
+    # Waterfalls (0x13) need their own HM and are never entered by plain Surf.
+    _SURF_WATER = frozenset((0x10, 0x11, 0x12, 0x14, 0x15))
+
+    def _surf_elevation(self, x: int, y: int, z: int, nx: int, ny: int) -> int | None:
+        """Elevation after mounting or leaving Surf, which the native game allows across a mismatch.
+
+        Surfable water is drawn at a different elevation than the shore (water 1,
+        land 3). The engine reports that mismatch as the Surf prompt itself
+        (``IsPlayerFacingSurfableFishableWater``: elevation mismatch while the
+        player stands at 3 facing surfable water) and ``CanStopSurfing`` accepts
+        only a destination at elevation 3. A planner that applies the ordinary
+        mismatch rule would treat every river as a wall, even with Surf usable.
+        """
+        if not self.allow_surf:
+            return None
+        target = int(self.elevation[ny, nx])
+        if int(self.behavior[ny, nx]) in self._SURF_WATER and z == 3:
+            return target
+        if int(self.behavior[y, x]) in self._SURF_WATER and target == 3:
+            return target
+        return None
+
     def _walkable(self, x: int, y: int) -> bool:
         if not self._inside(x, y) or int(self.collision[y, x]) != 0:
             return False
@@ -185,6 +208,8 @@ class GbaConstrainedAStar:
                 if not self._walkable(nx, ny):
                     continue
                 elevation = self._next_elevation(z, int(self.elevation[ny, nx]))
+                if elevation is None:
+                    elevation = self._surf_elevation(x, y, z, nx, ny)
                 if elevation is None:
                     continue
                 nz = elevation
