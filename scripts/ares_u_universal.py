@@ -67,6 +67,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     kb = KnowledgeBase.empty(kb_path) if args.kb_empty else KnowledgeBase.load(kb_path)
     if kb_path == SNAPSHOT_PATH:
         kb.path = run_dir / "kb.json"  # the frozen snapshot is read-only: this run keeps its own copy
+    use_textbook = not getattr(args, "no_textbook", False)
+    use_brain = not args.no_brain and use_textbook  # the brain carries its own textbook chart
     adapter = make_adapter(args.game)
     start = Path(args.start) if args.start else DEFAULT_STARTS.get(args.game)
     if args.resume and (run_dir / "latest.state").exists():
@@ -84,9 +86,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(line, flush=True)
 
     log(f"=== run {run_id} game={args.game} start={start} kb={kb_path} empty={args.kb_empty} "
-        f"sequence={args.sequence} t={time.strftime('%Y-%m-%d %H:%M:%S')}")
+        f"sequence={args.sequence} textbook={use_textbook} brain={use_brain} t={time.strftime('%Y-%m-%d %H:%M:%S')}")
     agent = UniversalAgent(adapter, kb, run_id=run_id, run_dir=run_dir, sequence=args.sequence,
-                           publish=not args.no_publish, seed=args.seed, use_brain=not args.no_brain, log=log, kb_save=args.kb_save)
+                           publish=not args.no_publish, seed=args.seed, use_brain=use_brain, log=log, kb_save=args.kb_save,
+                           use_textbook=use_textbook)
     memory = start.with_suffix(".mem")
     if memory.exists() and not args.fresh_memory:
         agent.load_memory(memory)  # resume as the same agent: map graph, heal spots, pending quests
@@ -159,6 +162,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--no-publish", action="store_true")
     run.add_argument("--no-brain", action="store_true", help="use the built-in type-chart policy only")
+    run.add_argument("--no-textbook", action="store_true",
+                     help="ablation: type effectiveness only from what was measured in play (KB.effectiveness("
+                          "use_textbook=False) in the agent policy); implies --no-brain, whose chart is built in")
     run.add_argument("--verbose", action="store_true")
     run.add_argument("--fresh-memory", action="store_true", help="ignore <start>.mem (agent memory) next to the state")
     run.set_defaults(func=cmd_run)

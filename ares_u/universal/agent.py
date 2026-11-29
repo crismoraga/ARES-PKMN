@@ -35,6 +35,7 @@ from .adapter import GameAdapter
 from .gates import GateTracker
 from .knowledge import KnowledgeBase, words
 from .model import DELTAS, DIRECTIONS, Direction, MapInfo, MapKey, MenuInfo, MonInfo, MoveInfo, Npc, Snapshot
+from .typechart import textbook_multi
 from .world import PASSABLE, Cell, Target, World, bfs, blocking_npc, edge_cells, first_step, interaction_cells
 
 STRONG = {"event": 1.0, "new_map": 1.0, "party": 3.0, "item": 2.0, "badge": 10.0, "win": 0.5, "level": 0.3,
@@ -120,8 +121,11 @@ def pp_restored(before: "tuple[MonInfo, ...] | list[MonInfo]", after: "tuple[Mon
 class UniversalAgent:
     def __init__(self, adapter: GameAdapter, kb: KnowledgeBase, *, run_id: str, run_dir: Path,
                  sequence: int = 1, publish: bool = True, seed: int = 0, use_brain: bool = True,
-                 log: Callable[[str], None] | None = None, kb_save: str = "milestone") -> None:
+                 log: Callable[[str], None] | None = None, kb_save: str = "milestone",
+                 use_textbook: bool = True) -> None:
         self.ad = adapter
+        self.use_textbook = use_textbook  # False: type knowledge only from what was measured in play (benchmarks)
+        self.firsts: dict[str, int] = {}  # frame of the first occurrence of events that are not adapter milestones
         self.kb_save = kb_save  # "milestone" (merge into the shared KB only when a milestone is reached), "always", "never"
         self.kb_saved_milestones = 0
         self.kb = kb
@@ -137,7 +141,9 @@ class UniversalAgent:
         self.stats: dict[str, int] = {k: 0 for k in (
             "actions", "battles", "wins", "losses", "ran", "caught", "stalls", "recoveries", "reloads", "heals",
             "talks", "naming_screens", "naming_presses", "menu_probes", "menu_exits", "yesno", "wrong_answers",
-            "repeated_questions", "blackouts", "type_obs", "walk_blocked", "random_steps", "warps", "maps")}
+            "repeated_questions", "blackouts", "type_obs", "walk_blocked", "random_steps", "warps", "maps",
+            # attack-quality counters (judged against the textbook chart, for evaluation only, never for decisions)
+            "attack_turns", "se_available", "se_chosen", "nve_chosen", "immune_chosen", "faints")}
         self.events: deque[str] = deque(maxlen=40)
         self.milestones: dict[str, dict[str, Any]] = {}
         self.flags: set[str] = set()
@@ -647,6 +653,7 @@ class UniversalAgent:
             via = "talk"
             spot = dict(self.last_talk)
         self.stats["heals"] += 1
+        self.firsts.setdefault("heal", self.ad.frame_count)
         lines = list(self.recent_lines)[-6:]
         self.kb.learn_heal(self.ad.key, self.ad.heal_signature(), lines, via)
         if spot is not None:
@@ -952,6 +959,11 @@ class UniversalAgent:
             self.battle["enemy_levels"].add(enemy.level)
             if enemy.hp == 0:
                 self.battle["enemy_fainted"] = True
+        if battle is not None and battle.me is not None and self.battle is not None and battle.me.hp == 0:
+            downed = self.battle.setdefault("own_fainted", set())
+            if battle.me.species_id not in downed:
+                downed.add(battle.me.species_id)
+                self.stats["faints"] += 1
         screen = snap.screen
         menu = screen.menu
         self.scan_battle_text(snap)
@@ -1131,7 +1143,7 @@ class UniversalAgent:
         for index, move in enumerate(me.moves):
             if move.pp <= 0:
                 continue
-            eff, _ = self.kb.effectiveness(move.type, enemy.types, self.ad.generation)
+            eff, _ = self.kb.effectiveness(move.type, enemy.types, self.ad.generation, self.use_textbook)
             stab = 1.5 if move.type in me.types else 1.0
             if move.power > 1:
                 value = move.power * max(move.accuracy, 30) / 100.0 * stab * eff
@@ -1235,12 +1247,37 @@ class UniversalAgent:
         self.goal = f"Combate: usar {move.name}"
         self.ad.press("A", 3, 10)
         enemy = battle.enemy
+        self.count_attack_quality(battle.me.moves, move, enemy)
         self.pending_attack = {"move": move.name, "type": move.type, "power": move.power,
                                "enemy_types": enemy.types if enemy else (), "enemy_hp": enemy.hp if enemy else 0,
                                "enemy_species": enemy.species_id if enemy else -1, "effect": None,
                                "tick": self.tick}
         self.attack_ctx = None
         self.turn_choice = None
+
+    def count_attack_quality(self, moves: "tuple[MoveInfo, ...] | list[MoveInfo]", chosen: MoveInfo,
+                             enemy: MonInfo | None) -> None:
+        """Generic evaluation counters: was a super-effective move available, was it chosen, was a bad one chosen.
+
+        Effectiveness is judged with the generation's textbook chart (ground truth of the game) and is never fed
+        back into any decision."""
+        if enemy is None or not enemy.types or chosen.power <= 1:
+            return
+        generation = self.ad.generation
+
+        def truth(move: MoveInfo) -> float:
+            return textbook_multi(move.type, enemy.types, generation)
+
+        self.stats["attack_turns"] += 1
+        if any(m.power > 1 and m.pp > 0 and truth(m) > 1.0 for m in moves):
+            self.stats["se_available"] += 1
+            if truth(chosen) > 1.0:
+                self.stats["se_chosen"] += 1
+        multiplier = truth(chosen)
+        if multiplier == 0.0:
+            self.stats["immune_chosen"] += 1
+        elif multiplier < 1.0:
+            self.stats["nve_chosen"] += 1
 
     def battle_party(self, snap: Snapshot, menu: MenuInfo) -> None:
         battle = snap.battle
@@ -1265,7 +1302,7 @@ class UniversalAgent:
                 if enemy is not None:
                     for move in mon.moves:
                         if move.power > 1 and move.pp > 0:
-                            eff, _ = self.kb.effectiveness(move.type, enemy.types, self.ad.generation)
+                            eff, _ = self.kb.effectiveness(move.type, enemy.types, self.ad.generation, self.use_textbook)
                             best = max(best, move.power * eff * (1.5 if move.type in mon.types else 1.0))
                 return best * (0.3 + mon.hp_fraction) * mon.level
 
@@ -2388,6 +2425,7 @@ class UniversalAgent:
                 "map_settle": {"waits": self.ad.settle_waits, "timeouts": self.ad.settle_timeouts},
                 "heal_spots": [{"map": self.ad.map_name(s["map"]), "cell": s["cell"]} for s in self.heal_spots],
                 "inherited": self.inherited, "knowledge": self.kb.summary(), "brain": self.brain_name,
+                "use_textbook": self.use_textbook, "use_brain": self.use_brain, "firsts": self.firsts,
                 "train_level": self.train_level, "timeline": self.timeline}
 
     def status(self) -> dict[str, Any]:
