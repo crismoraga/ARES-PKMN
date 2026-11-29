@@ -59,6 +59,7 @@ class MonInfo:
     status: str             # "" | "par" | "slp" | "psn" | "brn" | "frz" | "tox"
     moves: tuple[MoveInfo, ...]
     stats: dict[str, int] = field(default_factory=dict)
+    stages: dict[str, int] = field(default_factory=dict)  # battle stat stages -6..+6 (empty: not read)
 
     @property
     def fainted(self) -> bool:

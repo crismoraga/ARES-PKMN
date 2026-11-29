@@ -31,6 +31,7 @@ from ares_u.battle.model import build_policy, load_numpy, policy_numpy
 from ares_u.battle.obs import stack
 
 from .api import BattleView, BrainChoice, display_name
+from .moves import MoveFacts
 from .stadium_map import PolicyInput, PolicyMapper
 from .strategy import Analysis, Option, Strategist
 
@@ -141,6 +142,9 @@ class BattleBrain:
             self.checkpoint_reason = why
         self.last_analysis: Analysis | None = None
         self.last_probs: dict[str, float] = {}
+        # Stat-lowering moves used against the current foe, for views that do not report its stat stages.
+        self._drop_uses: dict[tuple[str, int, str], int] = {}
+        self._last_turn = 0
 
     # ------------------------------------------------------------------ public API
     def choose(self, view: BattleView) -> BrainChoice:
@@ -158,6 +162,8 @@ class BattleBrain:
                     probs[index] = table[row]
                     row += 1
         choices = [self._decide(plan, probs[index]) for index, plan in enumerate(plans)]
+        for plan, choice in zip(plans, choices):
+            self._note_choice(plan, choice)
         if plans:
             self.last_analysis = plans[-1].analysis
         return choices
@@ -212,6 +218,7 @@ class BattleBrain:
             reason = f"Red E1: {option.label if option else kind} (p={math.exp(logp[(kind, index)]):.0%})"
             return BrainChoice(kind, index, reason, self._scores(analysis, logp, {}))
         usable = [option for option in options if option.usable] or options
+        usable = self._without_stat_spam(plan, usable)
         strategic = max(usable, key=lambda item: (item.value, item.damage, -item.index))
         if self.mode == "strategy" or not logp or strategic.kind in ("run", "item"):
             return self._choice(strategic, analysis, logp, {}, policy_agrees=None)
@@ -224,6 +231,65 @@ class BattleBrain:
         assert chosen is not None
         top_policy = max(logp.items(), key=lambda item: item[1])[0] if logp else None
         return self._choice(chosen, analysis, logp, combined, policy_agrees=(top_policy == (kind, index)))
+
+    # ------------------------------------------------------------------ stat-lowering spam guard
+    @staticmethod
+    def _facts(analysis: Analysis, option: Option) -> MoveFacts | None:
+        if option.kind != "move" or analysis.me is None or not 0 <= option.index < len(analysis.me.moves):
+            return None
+        return analysis.me.moves[option.index]
+
+    @staticmethod
+    def _pure_drop(facts: MoveFacts | None) -> bool:
+        """A move that only lowers the foe's stats (Leer, Growl, Screech...): no damage, status, heal or boost."""
+        return facts is not None and bool(facts.drops) and not (facts.damaging or facts.inflicts or facts.heal
+                                                                 or facts.boosts)
+
+    @staticmethod
+    def _foe_key(view: BattleView) -> tuple[str, int, str]:
+        return view.enemy.species, int(view.enemy.level), view.me.species
+
+    def _repeated_drop(self, view: BattleView, facts: MoveFacts) -> bool:
+        """Has this stat-lowering move already been used on the foe now in the ring?
+
+        Exact when the view reports the foe's stat stages (all the stats the move lowers are already below
+        zero); otherwise counted from this brain's own earlier choices against the same foe."""
+        stages = view.enemy.stages
+        if stages is not None:
+            return all(int(stages.get(stat, 0)) < 0 for stat, _ in facts.drops)
+        return view.turn >= 1 and self._drop_uses.get(self._foe_key(view), 0) >= 1
+
+    def _without_stat_spam(self, plan: _Plan, usable: list[Option]) -> list[Option]:
+        """Drop pure stat-lowering moves that were already used on this foe, or that a damaging move beats.
+
+        The duel model scores 'Leer: Defence -1' as if it were the first use every turn, so a team whose real
+        attacks ran out of PP (or are resisted) lowered the foe's Defence for ever and was beaten without
+        ever attacking. While a damaging move is usable: a stat-lowering move is allowed once per foe, and
+        not at all when a super-effective attack exists."""
+        view, analysis = plan.view, plan.analysis
+        if view.turn <= 1 and self._last_turn > 1:
+            self._drop_uses.clear()  # a new battle (the turn counter restarted)
+        self._last_turn = view.turn
+        damaging = [item for item in usable if (facts := self._facts(analysis, item)) is not None
+                    and facts.damaging and item.multiplier > 0]
+        if not damaging:
+            return usable
+        super_effective = any(item.multiplier >= 2.0 for item in damaging)
+        kept = []
+        for item in usable:
+            facts = self._facts(analysis, item)
+            if self._pure_drop(facts) and facts is not None and (super_effective or self._repeated_drop(view, facts)):
+                continue
+            kept.append(item)
+        return kept or usable
+
+    def _note_choice(self, plan: _Plan, choice: BrainChoice) -> None:
+        if choice.kind != "move" or plan.view.turn < 1:
+            return
+        option = plan.analysis.option("move", choice.index)
+        if option is not None and self._pure_drop(self._facts(plan.analysis, option)):
+            key = self._foe_key(plan.view)
+            self._drop_uses[key] = self._drop_uses.get(key, 0) + 1
 
     def _choice(self, option: Option, analysis: Analysis, logp: dict[tuple[str, int], float],
                 combined: dict[tuple[str, int], float], policy_agrees: bool | None) -> BrainChoice:

@@ -86,13 +86,18 @@ def skeleton(text: str) -> str:
 
 
 def attack_pp_fraction(party: "tuple[MonInfo, ...] | list[MonInfo]") -> float:
-    """PP left on the damaging moves of the able team members (1.0 when unknown)."""
+    """PP left on the main attacks of the able team members (1.0 when unknown).
+
+    Main attacks = the damaging moves with at least half the power of the member's strongest one: a spent
+    Bite/Water Gun is not made up for by a full Rage (power 20), which used to hide an empty team."""
     left = total = 0
     for mon in party:
         if mon.hp <= 0:
             continue
-        for move in mon.moves:
-            if move.power > 0 and move.max_pp > 0:
+        damaging = [m for m in mon.moves if m.power > 0 and m.max_pp > 0]
+        strongest = max((m.power for m in damaging), default=0)
+        for move in damaging:
+            if move.power * 2 >= strongest:
                 left += move.pp
                 total += move.max_pp
     return left / total if total else 1.0
@@ -1030,10 +1035,14 @@ class UniversalAgent:
                             max_pp=move.max_pp)
 
         def mon_view(mon: MonInfo, honest: bool) -> Any:
+            # Own stats come from the battle struct, which already includes the stat stages (only accuracy and
+            # evasion are not baked in); the foe's stats are estimated, so all of its stages are reported.
+            stages = ({k: v for k, v in mon.stages.items() if k in ("acc", "eva")} if not honest else
+                      dict(mon.stages)) if mon.stages else None
             return MonView(species=mon.name, national_dex=mon.national_dex, level=mon.level, hp=mon.hp,
                            max_hp=mon.max_hp, types=mon.types, status=mon.status,
                            moves=[] if honest else [move_view(m) for m in mon.moves],
-                           stats=None if honest else dict(mon.stats))
+                           stats=None if honest else dict(mon.stats), stages=stages)
 
         battle = snap.battle
         assert battle is not None and battle.me is not None and battle.enemy is not None

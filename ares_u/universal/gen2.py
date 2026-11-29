@@ -27,6 +27,7 @@ pointer ($D1A6, bank = scripts bank $D1A3).
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -47,6 +48,7 @@ SYM: dict[str, int] = {
     "wMapBlocksBank": 0xD1A0, "wMapScriptsBank": 0xD1A3, "wMapEventsPointer": 0xD1A6,
     "wMapConnections": 0xD1A8, "wNorthMapConnection": 0xD1A9, "wTileset": 0xD1D9,
     "wEnemyMon": 0xD206, "wBattleMode": 0xD22D,
+    "wPlayerStatLevels": 0xC6CC, "wEnemyStatLevels": 0xC6D4,
     "wPlayerStruct": 0xD4D6, "wMapObjects": 0xD71E,
     "wMoney": 0xD84E, "wJohtoBadges": 0xD857, "wKantoBadges": 0xD858,
     "wNumItems": 0xD892, "wItems": 0xD893, "wNumKeyItems": 0xD8BC, "wKeyItems": 0xD8BD,
@@ -54,6 +56,7 @@ SYM: dict[str, int] = {
     "wMapGroup": 0xDCB5, "wPartyCount": 0xDCD7, "wPartyMons": 0xDCDF, "wPokedexCaught": 0xDE99,
 }
 
+STAGE_STATS = ("atk", "def", "spe", "spa", "spd", "acc", "eva")  # pokecrystal STAT_LEVEL order; 7 = neutral
 PARTY_MON_SIZE = 48
 BATTLE_MON_SIZE = 32
 OBJECT_STRUCT_SIZE = 0x28
@@ -258,6 +261,13 @@ class Gen2Adapter(GameAdapter):
                        level=level, hp=hp, max_hp=max_hp, types=types, status=_status(status), moves=moves,
                        stats=stats)
 
+    def _stages(self, symbol: str) -> dict[str, int]:
+        """Stat stages (-6..+6) of the battler; empty when the bytes do not look like stat levels."""
+        raw = self.ram(symbol, len(STAGE_STATS))
+        if not all(1 <= value <= 13 for value in raw):
+            return {}
+        return {stat: value - 7 for stat, value in zip(STAGE_STATS, raw)}
+
     def party(self) -> tuple[MonInfo, ...]:
         count = self.ram8("wPartyCount")
         if not 0 <= count <= 6:
@@ -279,6 +289,10 @@ class Gen2Adapter(GameAdapter):
         enemy_raw = self.ram("wEnemyMon", BATTLE_MON_SIZE)
         me = self._mon(me_raw, battle=True) if 0 < me_raw[0] <= 251 else None
         enemy = self._mon(enemy_raw, battle=True) if 0 < enemy_raw[0] <= 251 else None
+        if me is not None:
+            me = replace(me, stages=self._stages("wPlayerStatLevels"))
+        if enemy is not None:
+            enemy = replace(enemy, stages=self._stages("wEnemyStatLevels"))
         active = 0
         if me is not None:
             for index, mon in enumerate(self.party()):
