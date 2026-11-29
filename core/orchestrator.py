@@ -107,8 +107,12 @@ def scripted_wild_battle(bridge: Any) -> bool:
 
 
 def reentry_edge_used(edge: Any, position: tuple[int, int]) -> bool:
-    """A same-map section exit has been taken: the avatar stands on its arrival tile."""
-    return bool(edge.source == edge.destination and tuple(position) == tuple(edge.destination_xy))
+    """A same-map section exit has been taken: the avatar stands on its arrival tile.
+
+    A statue press has no such sign: its arrival tile is the one the avatar presses from.
+    """
+    return bool(edge.source == edge.destination and not edge.toggle_flag and
+                tuple(position) == tuple(edge.destination_xy))
 
 
 @dataclass
@@ -2349,7 +2353,10 @@ class AresAutonomousOrchestrator:
             self._reentry = None
         elif self._reentry is not None:
             reentry_map, reentry_edge, until = self._reentry
-            if reentry_map == current_map and self.bridge.frame_count < until and not reentry_edge_used(reentry_edge, position):
+            if (reentry_map == current_map and self.bridge.frame_count < until and
+                    not reentry_edge_used(reentry_edge, position) and
+                    (not reentry_edge.toggle_flag or
+                     self.topology.edge_reachable(reentry_edge, self.bridge, allow_surf, hm_usable))):
                 transition, target = reentry_edge, reentry_edge.source_xy
             else:
                 # A same-map teleport (Petalburg Gym doors) keeps the map key: once we stand on
@@ -2436,7 +2443,10 @@ class AresAutonomousOrchestrator:
                     target = moved.xy
             candidates: list[tuple[list[tuple[int, int]], tuple[int, int], int]] = []
             behaviors = self.bridge.extract_behavior_map()
-            for dx, dy, direction in ((0, 1, 2), (0, -1, 1), (1, 0, 3), (-1, 0, 4)):
+            sides: tuple[tuple[int, int, int], ...] = ((0, 1, 2), (0, -1, 1), (1, 0, 3), (-1, 0, 4))
+            if transition is not None and transition.toggle_flag and transition.direction == "up":
+                sides = sides[:1]  # a statue answers only a player standing south of it, facing north
+            for dx, dy, direction in sides:
                 adjacent = (target[0] + dx, target[1] + dy)
                 if (0 <= adjacent[1] < behaviors.shape[0] and 0 <= adjacent[0] < behaviors.shape[1] and
                         int(behaviors[adjacent[1], adjacent[0]]) == 0x80):

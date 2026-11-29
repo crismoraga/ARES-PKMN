@@ -14,8 +14,8 @@ from typing import Any, Literal, cast
 from core.bridge.ffi_mgba import GBABridgeProtocol
 from core.navigation.obstacles import FlagReader, FlagSnapshot, ObstacleModel, obstacle_model, template_objects
 from core.navigation.script_gates import (
-    CARD_DOOR_COST, CardDoor, card_doors_by_map, gate_state, gates_by_map, load_elevators, map_overlay,
-    unlockable_card_doors,
+    CARD_DOOR_COST, CardDoor, GateWorld, ToggledWorld, card_doors_by_map, gate_state, gates_by_map, load_elevators,
+    map_overlay, toggle_switches_by_map, unlockable_card_doors,
 )
 from core.navigation.source_data import MapKey, SourceMapCatalog, load_map_catalog
 from core.navigation.constrained_astar import GbaConstrainedAStar, Matrix
@@ -35,6 +35,10 @@ EXACT_WALKS = 64
 SOURCE_WALK_CACHE = 2048
 # Wall-clock bound of one route search; an overrun is reported as "no route".
 SEARCH_DEADLINE_SECONDS = 40.0
+# Walking tiles' worth charged for facing a statue switch and answering its prompt.
+TOGGLE_SWITCH_COST = 6.0
+# A route search state: map, entry tile, flags assumed flipped by statue switches on the way.
+SearchState = tuple[MapKey, XY, frozenset[str]]
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,11 @@ class WarpTransition:
     panel_xy: XY | None = None
     panel_script: str = ""
     panel_local_id: int = 0
+    # A statue switch (``kind == "script"`` on the same map) flips ``toggle_flag``
+    # and redraws the floors. ``toggle_from`` is the flag's value it is planned
+    # against: once the live flag differs the press was done and the edge is stale.
+    toggle_flag: str = ""
+    toggle_from: bool = False
 
 
 class HierarchicalWarpGraph:
@@ -418,7 +427,7 @@ class HierarchicalWarpGraph:
         x, y = edge.source_xy
         if edge.activation in ("interact", "directional") and edge.direction == "up":
             return ((x, y + 1),)
-        if edge.kind == "script" and edge.npc_local_id:
+        if edge.kind == "script" and (edge.npc_local_id or edge.toggle_flag):
             return ((x, y + 1), (x, y - 1), (x + 1, y), (x - 1, y))
         return (edge.source_xy,)
 
@@ -477,7 +486,8 @@ class HierarchicalWarpGraph:
                        bridge: GBABridgeProtocol | None = None, *,
                        flags: FlagReader | None = None,
                        hm_usable: frozenset[str] = frozenset(),
-                       capture: dict[str, Any] | None = None) -> dict[XY, float] | None:
+                       capture: dict[str, Any] | None = None,
+                       toggled: frozenset[str] = frozenset()) -> dict[XY, float] | None:
         """Reachable tile costs; ``bridge`` selects live RAM matrices and actors.
 
         Source planning still includes object templates (trees, rocks, story
@@ -486,10 +496,16 @@ class HierarchicalWarpGraph:
 
         ``capture`` receives the planner, its origin state and the unlockable
         doors, and bypasses the caches (path recovery for door crossings).
+        ``toggled`` names flags assumed flipped by statue switches pressed on
+        the way: the map is then drawn from source with the opposite overlay,
+        never from live RAM (which shows the layout as it is now).
         """
         if self.catalog is None or position == (-1, -1):
             return None
         game = self.catalog.game
+        if bridge is not None and toggled:
+            flags = flags if flags is not None else FlagSnapshot(bridge)
+            bridge = None
         if bridge is not None:
             coords = bridge.get_player_coords_and_map()
             if (coords["map_group"], coords["map_num"]) != key:
@@ -501,8 +517,10 @@ class HierarchicalWarpGraph:
             collision, elevation = cast(Matrix, (packed >> 10) & 3), cast(Matrix, packed >> 12)
             # On-load scripts wall or open tiles depending on story flags; the
             # live map will show them, so the source plan must agree.
-            overlay = (map_overlay(game, str(self.catalog.maps[key]["name"]), flags)
-                       if isinstance(flags, FlagSnapshot) else ())
+            world: GateWorld | None = flags if isinstance(flags, FlagSnapshot) else None
+            if toggled:
+                world = ToggledWorld(world, toggled)
+            overlay = map_overlay(game, str(self.catalog.maps[key]["name"]), world)
             if overlay:
                 collision = collision.copy()
                 for x, y, impassable in overlay:
@@ -600,6 +618,12 @@ class HierarchicalWarpGraph:
     def edge_reachable(self, edge: WarpTransition, bridge: GBABridgeProtocol, allow_surf: bool = False,
                        hm_usable: frozenset[str] = frozenset()) -> bool:
         """Whether a committed exit is still walkable from the live avatar tile."""
+        if edge.toggle_flag:
+            try:
+                if FlagSnapshot(bridge).flag(edge.toggle_flag) != edge.toggle_from:
+                    return False  # the statue was pressed: the planned layout change has happened
+            except (ValueError, RuntimeError):
+                pass
         walking = self.live_walking_costs(bridge, allow_surf, hm_usable)
         if walking is None:
             return True
@@ -630,6 +654,13 @@ class HierarchicalWarpGraph:
             return True
         return False
 
+    def _switch_maps_reachable(self, start: MapKey, completed: frozenset[str]) -> bool:
+        """Whether some map this search can reach holds a statue switch."""
+        if self.catalog is None:
+            return False
+        switches = toggle_switches_by_map(self.catalog.game)
+        return any(key in switches for key in self._coarsely_reachable(start, completed))
+
     def find_route(self, start: MapKey, goal: MapKey,
                    completed: frozenset[str] = frozenset(),
                    current_xy: XY | None = None,
@@ -640,6 +671,38 @@ class HierarchicalWarpGraph:
             return []
         if goal not in self._coarsely_reachable(start, completed):
             return None
+        route = self._route_search(start, goal, completed, current_xy, bridge, validate_local, hm_usable, False)
+        if (route is None and validate_local and not self.last_search_truncated and
+                self._switch_maps_reachable(start, completed)):
+            # Barriers that only a statue switch opens (Pokemon Mansion): a route
+            # may press one on the way. Tried second, so every other search is unchanged.
+            route = self._route_search(start, goal, completed, current_xy, bridge, validate_local, hm_usable, True)
+        return route
+
+    def _toggle_moves(self, key: MapKey, walking: dict[XY, float], toggled: frozenset[str],
+                      flags: FlagReader | None) -> list[tuple[WarpTransition, float]]:
+        """Statue presses available on ``key``: each flips its flag and leaves the avatar beside the statue."""
+        assert self.catalog is not None
+        moves: list[tuple[WarpTransition, float]] = []
+        base = flags if isinstance(flags, FlagSnapshot) else None
+        for switch in toggle_switches_by_map(self.catalog.game).get(key, ()):
+            direction = "up" if switch.facing_north else ""
+            statue = WarpTransition(key, key, switch.xy, switch.xy, kind="script", script=switch.script,
+                                    activation="interact", direction=direction, toggle_flag=switch.flag)
+            beside = [(walking.get(tile, math.inf), tile) for tile in self._approach_tiles(statue)]
+            reachable = [(cost, tile) for cost, tile in beside if math.isfinite(cost)]
+            if not reachable:
+                continue
+            cost, tile = min(reachable)
+            current = ToggledWorld(base, toggled).flag(switch.flag)
+            moves.append((WarpTransition(key, key, switch.xy, tile, kind="script", script=switch.script,
+                                         cost=TOGGLE_SWITCH_COST, activation="interact", direction=direction,
+                                         toggle_flag=switch.flag, toggle_from=bool(current)), cost))
+        return moves
+
+    def _route_search(self, start: MapKey, goal: MapKey, completed: frozenset[str], current_xy: XY | None,
+                      bridge: GBABridgeProtocol | None, validate_local: bool, hm_usable: frozenset[str],
+                      toggles: bool) -> list[WarpTransition] | None:
         # Entry coordinates are part of the state. Charging the approach only
         # in the first map makes a one-tile exit followed by 18 maps seem cheaper
         # than walking 39 tiles north, and causes oscillation when replanning.
@@ -653,11 +716,11 @@ class HierarchicalWarpGraph:
                 flags = FlagSnapshot(bridge)
             except (ValueError, RuntimeError):
                 flags = None
-        initial = start, entry
-        frontier: list[tuple[float, tuple[MapKey, XY]]] = [(0, initial)]
+        initial: SearchState = start, entry, frozenset()
+        frontier: list[tuple[float, SearchState]] = [(0, initial)]
         distances = {initial: 0.0}
-        previous: dict[tuple[MapKey, XY], tuple[tuple[MapKey, XY], WarpTransition]] = {}
-        searched: dict[MapKey, list[dict[XY, float]]] = {}
+        previous: dict[SearchState, tuple[SearchState, WarpTransition]] = {}
+        layers: dict[frozenset[str], dict[MapKey, list[dict[XY, float]]]] = {}
         walks = 0
         self.last_search_truncated = False
         deadline = time.monotonic() + self.search_deadline_seconds
@@ -665,7 +728,8 @@ class HierarchicalWarpGraph:
             distance, state = heapq.heappop(frontier)
             if distance != distances[state]:
                 continue
-            key, position = state
+            key, position, toggled = state
+            searched = layers.setdefault(toggled, {})
             if key == goal:
                 route: list[WarpTransition] = []
                 while state != initial:
@@ -684,10 +748,18 @@ class HierarchicalWarpGraph:
                     return None
             walking = self._walking_costs(key, position, allow_surf,
                 bridge if (state == initial or key == start) else None,
-                flags=flags, hm_usable=hm_usable) if validate_local else None
+                flags=flags, hm_usable=hm_usable, toggled=toggled) if validate_local else None
             if walking is not None:
                 walks += 1
                 searched.setdefault(key, []).append(walking)
+            if toggles and walking is not None:
+                for press, approach in self._toggle_moves(key, walking, toggled, flags):
+                    flipped = toggled ^ {press.toggle_flag}
+                    new = distance + press.cost + approach
+                    neighbor = key, press.destination_xy, flipped
+                    if new < distances.get(neighbor, math.inf):
+                        distances[neighbor], previous[neighbor] = new, (state, press)
+                        heapq.heappush(frontier, (new, neighbor))
             for edge in self.transitions_from(key, completed, bridge):
                 if walking is None:
                     approach = abs(edge.source_xy[0] - position[0]) + abs(edge.source_xy[1] - position[1]) if position != (-1, -1) else 0.0
@@ -696,7 +768,7 @@ class HierarchicalWarpGraph:
                     if not math.isfinite(approach):
                         continue
                 new = distance + edge.cost + approach
-                neighbor = edge.destination, edge.destination_xy
+                neighbor = edge.destination, edge.destination_xy, toggled
                 if new < distances.get(neighbor, math.inf):
                     distances[neighbor], previous[neighbor] = new, (state, edge)
                     heapq.heappush(frontier, (new, neighbor))
@@ -706,6 +778,19 @@ class HierarchicalWarpGraph:
                            completed: frozenset[str] = frozenset(), current_xy: XY | None = None,
                            bridge: GBABridgeProtocol | None = None,
                            hm_usable: frozenset[str] = frozenset()) -> list[WarpTransition] | None:
+        targets = frozenset(goal_tiles)
+        if self.catalog is None or not targets or current_xy is None:
+            return None
+        if goal != start and goal not in self._coarsely_reachable(start, completed):
+            return None
+        route = self._tile_route_search(start, goal, targets, completed, current_xy, bridge, hm_usable, False)
+        if route is None and not self.last_search_truncated and self._switch_maps_reachable(start, completed):
+            route = self._tile_route_search(start, goal, targets, completed, current_xy, bridge, hm_usable, True)
+        return route
+
+    def _tile_route_search(self, start: MapKey, goal: MapKey, targets: frozenset[XY],
+                           completed: frozenset[str], current_xy: XY, bridge: GBABridgeProtocol | None,
+                           hm_usable: frozenset[str], toggles: bool) -> list[WarpTransition] | None:
         """Route whose final entry into ``goal`` can actually walk to a goal tile.
 
         Caves such as Mt. Moon, Rock Tunnel or Granite Cave split one map ID into
@@ -714,11 +799,7 @@ class HierarchicalWarpGraph:
         point reaches one of ``goal_tiles``. An empty route means the target is
         already reachable from the current tile.
         """
-        targets = set(goal_tiles)
-        if self.catalog is None or not targets or current_xy is None:
-            return None
-        if goal != start and goal not in self._coarsely_reachable(start, completed):
-            return None
+        assert self.catalog is not None
         surf_badge = "GYM_5_NORMAN" if self.catalog.game == "emerald" else "GYM_5_KOGA"
         allow_surf = ("HM_SURF" in completed and surf_badge in completed) or "surf" in hm_usable
         flags: FlagReader | None = None
@@ -727,12 +808,12 @@ class HierarchicalWarpGraph:
                 flags = FlagSnapshot(bridge)
             except (ValueError, RuntimeError):
                 flags = None
-        initial = start, current_xy
-        frontier: list[tuple[float, tuple[MapKey, XY]]] = [(0, initial)]
+        initial: SearchState = start, current_xy, frozenset()
+        frontier: list[tuple[float, SearchState]] = [(0, initial)]
         distances = {initial: 0.0}
-        previous: dict[tuple[MapKey, XY], tuple[tuple[MapKey, XY], WarpTransition]] = {}
+        previous: dict[SearchState, tuple[SearchState, WarpTransition]] = {}
         expanded = 0
-        searched: dict[MapKey, list[dict[XY, float]]] = {}
+        layers: dict[frozenset[str], dict[MapKey, list[dict[XY, float]]]] = {}
         walks = 0
         self.last_search_truncated = False
         deadline = time.monotonic() + self.search_deadline_seconds
@@ -741,14 +822,15 @@ class HierarchicalWarpGraph:
             if distance != distances[state]:
                 continue
             expanded += 1
-            key, position = state
+            key, position, toggled = state
+            searched = layers.setdefault(toggled, {})
             if walks >= EXACT_WALKS and self._covered_by_walk(key, position, searched):
                 continue
             if self._search_expired(deadline):
                 return None
             walking = self._walking_costs(key, position, allow_surf,
                                           bridge if (state == initial or key == start) else None,
-                                          flags=flags, hm_usable=hm_usable)
+                                          flags=flags, hm_usable=hm_usable, toggled=toggled)
             if walking is None:
                 return None
             walks += 1
@@ -760,12 +842,19 @@ class HierarchicalWarpGraph:
                     route.append(edge)
                     state = parent
                 return route[::-1]
+            if toggles:
+                for press, approach in self._toggle_moves(key, walking, toggled, flags):
+                    new = distance + press.cost + approach
+                    neighbor = key, press.destination_xy, toggled ^ {press.toggle_flag}
+                    if new < distances.get(neighbor, math.inf):
+                        distances[neighbor], previous[neighbor] = new, (state, press)
+                        heapq.heappush(frontier, (new, neighbor))
             for edge in self.transitions_from(key, completed, bridge):
                 approach = min((walking.get(tile, math.inf) for tile in self._approach_tiles(edge)), default=math.inf)
                 if not math.isfinite(approach):
                     continue
                 new = distance + edge.cost + approach
-                neighbor = edge.destination, edge.destination_xy
+                neighbor = edge.destination, edge.destination_xy, toggled
                 if new < distances.get(neighbor, math.inf):
                     distances[neighbor], previous[neighbor] = new, (state, edge)
                     heapq.heappush(frontier, (new, neighbor))

@@ -733,6 +733,77 @@ def map_overlay(game: str, map_name: str, world: GateWorld | None) -> tuple[tupl
 
 
 # ---------------------------------------------------------------------------
+# Toggle switches (Pokemon Mansion statues)
+
+@dataclass(frozen=True)
+class ToggleSwitch:
+    """An interact event that flips a flag the map's on-load overlay depends on.
+
+    Each Mansion statue runs ``SecretSwitch``: it sets the switch flag, or
+    clears it when already set, and redraws the barrier metatiles of every
+    floor to match. The flag is global, so one statue on any floor reshapes all
+    four: the 1F stairs to B1F stand behind barriers until some statue is used.
+    The statues are ``bg_event`` signs that answer only a player facing north,
+    so the press is made from the tile south of them (``facing_north``).
+    """
+    key: MapKey
+    map_name: str
+    xy: XY
+    script: str
+    flag: str
+    facing_north: bool = False
+
+
+class ToggledWorld:
+    """A world in which some flags are the opposite of what ``base`` observes.
+
+    Source plans use it to ask what a map looks like once a statue has been
+    pressed. Without a base (a planner with no RAM) a flag reads as clear
+    before it is toggled, as it does in a new game.
+    """
+
+    def __init__(self, base: GateWorld | None, toggled: frozenset[str]) -> None:
+        self.base = base
+        self.toggled = toggled
+
+    def flag(self, name: str) -> bool | None:
+        value = False if self.base is None else self.base.flag(name)
+        return None if value is None else value != (name in self.toggled)
+
+    def var(self, name: str) -> int | None:
+        return None if self.base is None else self.base.var(name)
+
+    def item_count(self, name: str) -> int | None:
+        return None if self.base is None else self.base.item_count(name)
+
+    def party_move_slot(self, name: str) -> int | None:
+        return None if self.base is None else self.base.party_move_slot(name)
+
+
+@lru_cache(maxsize=2)
+def toggle_switches_by_map(game: str) -> dict[MapKey, tuple[ToggleSwitch, ...]]:
+    """Interact events that both set and clear a flag some on-load overlay of their map tests."""
+    catalog = load_map_catalog(game)
+    result: dict[MapKey, tuple[ToggleSwitch, ...]] = {}
+    for name, rows in load_overlays(game).items():
+        key = catalog.by_name.get(name)
+        if key is None:
+            continue
+        overlay_flags = {str(literal[1]) for conditions, _ in rows for literal in conditions if literal[0] == "flag"}
+        found: list[ToggleSwitch] = []
+        for target in catalog.targets(name):
+            if target["action"] != "interact":
+                continue
+            effect = catalog.effects(str(target["script"]))
+            for flag in sorted(overlay_flags & effect.set_flags & effect.clear_flags):
+                found.append(ToggleSwitch(key, name, (int(target["x"]), int(target["y"])), str(target["script"]), flag,
+                                          target.get("player_facing_dir") == "BG_EVENT_PLAYER_FACING_NORTH"))
+        if found:
+            result[key] = tuple(sorted(found, key=lambda switch: switch.xy))
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Card-key doors (Silph Co.)
 
 CARD_KEY_ITEM = "ITEM_CARD_KEY"
