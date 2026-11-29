@@ -84,6 +84,17 @@ ARES_API void* ares_create(const char* rom) {
     return h;
 }
 
+/* Pin the cartridge real-time clock (Crystal MBC3, Emerald/Ruby/Sapphire GPIO RTC) to a fake epoch: time
+ * starts at epoch_ms (Unix milliseconds) and then advances with *emulated* frames only, so two runs of the
+ * same input log are bit-identical whatever the host clock says. Opt-in: ares_create keeps the host clock. */
+ARES_API int ares_set_rtc_fake_epoch(void* ptr, int64_t epoch_ms) {
+    if (!ptr) { set_error("Invalid core handle"); return 0; }
+    AresCore* h = ptr;
+    h->core->rtc.override = RTC_FAKE_EPOCH;
+    h->core->rtc.value = epoch_ms;
+    return 1;
+}
+
 ARES_API void ares_destroy(void* ptr) {
     if (!ptr) return;
     AresCore* h = ptr;

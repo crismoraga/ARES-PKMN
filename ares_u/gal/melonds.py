@@ -59,7 +59,7 @@ def _silent_audio() -> Any:
 class MelonDSBridge:
     """NDS bridge over melonDS DS; observation = top screen (256x192)."""
 
-    def __init__(self, spec: Any, core: Path | None = None) -> None:
+    def __init__(self, spec: Any, core: Path | None = None, extra_options: dict[bytes, bytes] | None = None) -> None:
         from libretro import IterableInputDriver, Session
         from libretro.api import JoypadState
 
@@ -86,7 +86,7 @@ class MelonDSBridge:
                     pointer = PointerState((Pointer(*bridge._touch, pressed=True),))
                 yield PortState(joypad=bridge._pad, pointer=pointer)
 
-        self._session: Any = Session(str(core_path), str(rom), options=dict(OPTIONS),
+        self._session: Any = Session(str(core_path), str(rom), options={**OPTIONS, **(extra_options or {})},
                                      input=lambda: IterableInputDriver(inputs), audio=_silent_audio)
         self._session.__enter__()
         size = int(self._session.core.get_memory_size(RETRO_MEMORY_SYSTEM_RAM))
