@@ -109,6 +109,25 @@ def _write_heartbeat(directory: Path, phase: str, frames: int, restart_count: in
         "restart_count": restart_count}).encode("utf-8"))
 
 
+def _search_heartbeat(controller: AresAutonomousOrchestrator, directory: Path,
+                      restart_count: int, interval: float = 5.0) -> Callable[[], None]:
+    """Heartbeat from inside a long route search, which runs within one frame step.
+
+    Called by the search loop on the frame-owning thread after each finished
+    local walk, so it proves progress; a search that stops advancing stays silent.
+    """
+    last = 0.0
+
+    def beat() -> None:
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= interval:
+            last = now
+            _write_heartbeat(directory, "running", controller.bridge.frame_count, restart_count)
+
+    return beat
+
+
 def _latest_checkpoint(directory: Path) -> Path | None:
     try:
         pointer = json.loads((directory / "latest.json").read_text(encoding="utf-8"))
@@ -306,6 +325,8 @@ def _run_attempt(game: Game, backend: str, directory: Path, *, resume: bool,
                 ROOT.parent / ROM_NAMES[game], game == "emerald", checkpoint_dir=directory, seed=seed)
         else:
             controller = build_laboratory(game == "emerald", seed, checkpoint_dir=directory)
+        if isinstance(controller, AresAutonomousOrchestrator):
+            controller.topology.search_progress = _search_heartbeat(controller, directory, restart_count)
         if resume:
             _write_heartbeat(directory, "restoring", 0, restart_count)
             controller.load_checkpoint(checkpoint)

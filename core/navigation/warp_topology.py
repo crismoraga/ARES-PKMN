@@ -4,8 +4,9 @@ from __future__ import annotations
 import heapq
 import json
 import math
+import time
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -20,6 +21,20 @@ from core.navigation.source_data import MapKey, SourceMapCatalog, load_map_catal
 from core.navigation.constrained_astar import GbaConstrainedAStar, Matrix
 
 XY = tuple[int, int]
+
+# A route search tracks one (map, entry tile) state per way into a map. On an
+# open map with Surf (Route 120's sea, 80x40 tiles) that is one ~25 ms local
+# Dijkstra per border tile, thousands in all: minutes for an exhaustive failed
+# search. The first ``EXACT_WALKS`` local searches stay exact (and so does any
+# route found within them); after that a state reachable from an already
+# searched entry of its map is not walked again. Reachability is transitive, so
+# the exits it could use are already queued from that entry: completeness is
+# kept, only the cost of reaching them is no longer re-measured per tile.
+EXACT_WALKS = 64
+# Source-map walks kept (LRU); one exhaustive search touches several hundred.
+SOURCE_WALK_CACHE = 2048
+# Wall-clock bound of one route search; an overrun is reported as "no route".
+SEARCH_DEADLINE_SECONDS = 40.0
 
 
 @dataclass(frozen=True)
@@ -70,6 +85,11 @@ class HierarchicalWarpGraph:
         self._obstacle_cache: dict[tuple[object, ...], ObstacleModel] = {}
         self._live_walk_cache: dict[tuple[object, ...], dict[XY, float]] = {}
         self._coarse_reachability_cache: tuple[tuple[MapKey, frozenset[str]], frozenset[MapKey]] | None = None
+        # The deadline turns a pathological search into "no route"; the hook lets
+        # a supervisor see that a long search is still making progress.
+        self.search_deadline_seconds = SEARCH_DEADLINE_SECONDS
+        self.search_progress: Callable[[], None] | None = None
+        self.last_search_truncated = False
         for transition in transitions:
             self.add_transition(transition)
 
@@ -503,6 +523,9 @@ class HierarchicalWarpGraph:
             cache_key: tuple[object, ...] = (key, position, allow_surf, obstacles, overlay, doors)
             cached = self._source_walk_cache.get(cache_key) if capture is None else None
             if cached is not None:
+                # Least recently used leaves first: one exhaustive search visits
+                # more entry tiles than the cache holds.
+                self._source_walk_cache[cache_key] = self._source_walk_cache.pop(cache_key)
                 return cached
             objects = []
             player_id = 0
@@ -557,7 +580,7 @@ class HierarchicalWarpGraph:
             capture.update(planner=planner, origin=(*position, actor_z), doors=doors)
             return result
         if bridge is None:
-            if len(self._source_walk_cache) >= 512:
+            if len(self._source_walk_cache) >= SOURCE_WALK_CACHE:
                 self._source_walk_cache.pop(next(iter(self._source_walk_cache)))
             self._source_walk_cache[cache_key] = result
         else:
@@ -581,6 +604,31 @@ class HierarchicalWarpGraph:
         if walking is None:
             return True
         return any(math.isfinite(walking.get(tile, math.inf)) for tile in self._approach_tiles(edge))
+
+    def _covered_by_walk(self, key: MapKey, position: XY, searched: dict[MapKey, list[dict[XY, float]]]) -> bool:
+        """Whether ``position`` lies in a local walk already run from another entry of the same map.
+
+        Everything reachable from it is then reachable from that entry too. Not
+        applied to a teleporter tile (a walk may leave it but never crosses it)
+        or to an elevation-15 tile (the avatar keeps whatever elevation it had).
+        """
+        walks = searched.get(key)
+        if not walks or self.catalog is None or not any(position in walk for walk in walks):
+            return False
+        grid = self.catalog.grid(key)
+        x, y = position
+        if not (0 <= y < grid.shape[0] and 0 <= x < grid.shape[1]) or int(grid[y, x]) >> 12 == 15:
+            return False
+        return not any(edge.kind == "warp" and edge.source_xy == position for edge in self.adjacency.get(key, ()))
+
+    def _search_expired(self, deadline: float) -> bool:
+        """Report progress to the supervisor hook; true once the search outran its wall-clock budget."""
+        if self.search_progress is not None:
+            self.search_progress()
+        if time.monotonic() > deadline:
+            self.last_search_truncated = True
+            return True
+        return False
 
     def find_route(self, start: MapKey, goal: MapKey,
                    completed: frozenset[str] = frozenset(),
@@ -609,6 +657,10 @@ class HierarchicalWarpGraph:
         frontier: list[tuple[float, tuple[MapKey, XY]]] = [(0, initial)]
         distances = {initial: 0.0}
         previous: dict[tuple[MapKey, XY], tuple[tuple[MapKey, XY], WarpTransition]] = {}
+        searched: dict[MapKey, list[dict[XY, float]]] = {}
+        walks = 0
+        self.last_search_truncated = False
+        deadline = time.monotonic() + self.search_deadline_seconds
         while frontier:
             distance, state = heapq.heappop(frontier)
             if distance != distances[state]:
@@ -625,9 +677,17 @@ class HierarchicalWarpGraph:
             # ID. Manhattan proximity to a warp does not establish reachability.
             # Re-entering the current map also uses live RAM: leaving and coming
             # back must never "forget" a live obstacle (the Route 2 Cut tree loop).
+            if validate_local:
+                if walks >= EXACT_WALKS and self._covered_by_walk(key, position, searched):
+                    continue
+                if self._search_expired(deadline):
+                    return None
             walking = self._walking_costs(key, position, allow_surf,
                 bridge if (state == initial or key == start) else None,
                 flags=flags, hm_usable=hm_usable) if validate_local else None
+            if walking is not None:
+                walks += 1
+                searched.setdefault(key, []).append(walking)
             for edge in self.transitions_from(key, completed, bridge):
                 if walking is None:
                     approach = abs(edge.source_xy[0] - position[0]) + abs(edge.source_xy[1] - position[1]) if position != (-1, -1) else 0.0
@@ -672,17 +732,27 @@ class HierarchicalWarpGraph:
         distances = {initial: 0.0}
         previous: dict[tuple[MapKey, XY], tuple[tuple[MapKey, XY], WarpTransition]] = {}
         expanded = 0
+        searched: dict[MapKey, list[dict[XY, float]]] = {}
+        walks = 0
+        self.last_search_truncated = False
+        deadline = time.monotonic() + self.search_deadline_seconds
         while frontier and expanded < 4096:
             distance, state = heapq.heappop(frontier)
             if distance != distances[state]:
                 continue
             expanded += 1
             key, position = state
+            if walks >= EXACT_WALKS and self._covered_by_walk(key, position, searched):
+                continue
+            if self._search_expired(deadline):
+                return None
             walking = self._walking_costs(key, position, allow_surf,
                                           bridge if (state == initial or key == start) else None,
                                           flags=flags, hm_usable=hm_usable)
             if walking is None:
                 return None
+            walks += 1
+            searched.setdefault(key, []).append(walking)
             if key == goal and any(tile in walking for tile in targets):
                 route: list[WarpTransition] = []
                 while state != initial:
