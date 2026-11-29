@@ -33,8 +33,11 @@ def test_emerald_post_battle_evolution_learns_mud_shot_and_resumes() -> None:
         assert controller.menu.menu_mode() == "evolution"
         for _ in range(1600):
             controller.step_vblank_cycle()
-        marshtomp = controller.bridge.get_decrypted_player_party()[0]
-        assert marshtomp["species"] == 284 and 341 in marshtomp["moves"]  # Mud Shot learned
+        # Team training (core/planner/team_training.desired_lead) may reorder the party once the
+        # campaign resumes, putting the weakest member in front; find Marshtomp by species, not slot.
+        party = controller.bridge.get_decrypted_player_party()
+        marshtomp = next((member for member in party if member["species"] == 284), None)
+        assert marshtomp is not None and 341 in marshtomp["moves"]  # evolved and Mud Shot learned
         assert 117 not in marshtomp["moves"]  # Bide (situational) was the move forgotten
         assert controller.menu.menu_mode() != "evolution" and controller.scene != "evolution"
         assert controller.metrics.faults == 0
