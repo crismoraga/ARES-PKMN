@@ -74,3 +74,14 @@ def test_ordinary_dialogs_are_not_pushbacks() -> None:
     start(g)
     g.dialog_ended(ROUTE23, (5, 20), 100 + DIALOG_WINDOW + 5, frame=0)   # too late
     assert g.pending is None
+
+
+def test_one_pushback_is_a_cutscene_two_are_a_guard() -> None:
+    g = GateTracker()
+    assert not g.strike(NORTH, 0)                              # tutorial/cutscene seen once: exit stays open
+    assert g.strike(NORTH, 0)                                  # the same exit turned us away again: a guard
+    g = GateTracker()
+    assert not g.strike(NORTH, 0)
+    assert not g.strike(NORTH, 1)                              # a badge in between resets the count
+    assert g.strike(NORTH, 1)
+    assert not g.strike(("conn", ROUTE23, "down"), 1)          # exits are counted separately

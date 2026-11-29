@@ -18,7 +18,8 @@ from .model import (DELTAS, DIRECTIONS, GRASS, LEDGE_DIRECTION, OPPOSITE, WARP_C
 
 Cell = tuple[int, int]
 PASSABLE = frozenset({1, 4})          # FLOOR, GRASS: cells a path may cross
-EDGE_DIRS: dict[Direction, str] = {"up": "north", "down": "south", "left": "west", "right": "east"}
+FOG_RANGE_X, FOG_RANGE_Y = 4, 3       # an unlisted npc this close to the player is really gone
+EDGE_DIRS: dict[Direction, str] ={"up": "north", "down": "south", "left": "west", "right": "east"}
 
 
 @dataclass
@@ -65,6 +66,7 @@ class MapMemory:
     crossings: dict[str, set[Cell]] = field(default_factory=dict)  # edge direction -> cells that crossed
     counter_npcs: set[int] = field(default_factory=set)        # npcs served across a counter (clerk, nurse)
     heal_probed: dict[int, int] = field(default_factory=dict)  # npc -> tick of the last 'can you heal?' talk
+    fog_npcs: dict[int, Cell] = field(default_factory=dict)    # standing npcs last seen (out of the object list now)
 
     def to_json(self) -> dict[str, Any]:
         return {"name": self.name, "visits": self.visits, "visited": len(self.visited),
@@ -201,7 +203,36 @@ class World:
         memory.signs.update(info.signs)
         for npc in npcs:
             memory.npcs[npc.index] = (npc.x, npc.y, npc.sprite, npc.is_item)
+        self.remember_static_npcs(memory, npcs, x, y)
         return memory
+
+    @staticmethod
+    def remember_static_npcs(memory: MapMemory, npcs: list[Npc], x: int, y: int) -> None:
+        """Keep the cells of standing NPCs that scrolled out of the object list.
+
+        Gen 2 only keeps the objects near the camera alive: an attendant guarding a door 8 cells away
+        vanishes from the list when the player steps back, the door looks open again and the agent
+        walks toward it, sees the attendant, turns away... forever. A standing NPC is remembered until
+        its cell is close enough to the player to be on screen without the NPC being listed."""
+        fog: dict[int, Cell] | None = getattr(memory, "fog_npcs", None)
+        if fog is None:
+            fog = memory.fog_npcs = {}  # memory pickled before this field existed
+        listed = set()
+        for npc in npcs:
+            listed.add(npc.index)
+            if npc.moving:
+                fog.pop(npc.index, None)
+            else:
+                fog[npc.index] = (npc.x, npc.y)
+        for index, (nx, ny) in list(fog.items()):
+            if index not in listed and abs(nx - x) <= FOG_RANGE_X and abs(ny - y) <= FOG_RANGE_Y:
+                del fog[index]  # in plain sight and gone: it moved away
+
+    def fogged_npc_cells(self, key: MapKey, npcs: list[Npc]) -> set[Cell]:
+        """Cells of remembered standing NPCs that are not in the current object list."""
+        fog: dict[int, Cell] = getattr(self.mem(key), "fog_npcs", None) or {}
+        listed = {npc.index for npc in npcs}
+        return {cell for index, cell in fog.items() if index not in listed}
 
     def record_warp(self, src: MapKey, cell: Cell, dest: MapKey, arrival: Cell) -> None:
         memory = self.mem(src)

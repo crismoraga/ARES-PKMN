@@ -8,7 +8,7 @@ import numpy as np
 
 from ares_u.universal.agent import PINGPONG_HOPS, UniversalAgent
 from ares_u.universal.knowledge import KnowledgeBase
-from ares_u.universal.model import FLOOR, WALL, WARP_CELL, Connection, MapInfo, Warp
+from ares_u.universal.model import FLOOR, WALL, WARP_CELL, Connection, MapInfo, Npc, Warp
 from ares_u.universal.world import World, bfs, edge_cells, first_step, path_to
 
 
@@ -125,3 +125,36 @@ def test_tabu_expires(tmp_path: Path) -> None:
     assert agent.is_tabu(("warp", (0, 1), (2, 4)))
     agent.tick += 101
     assert not agent.is_tabu(("warp", (0, 1), (2, 4)))
+
+
+def test_standing_npc_stays_blocked_after_it_leaves_the_object_list() -> None:
+    """Gen 2 drops far objects: an attendant guarding a door must not make the door look open again."""
+    info = room(width=16, height=6)
+    world = World()
+    guard = Npc(index=3, x=13, y=3, sprite=56)
+    world.observe(info, [guard], 7, 4)                         # seen from 6 cells away
+    assert world.fogged_npc_cells(info.key, []) == {(13, 3)}   # gone from the list at x=5: still there
+    assert world.fogged_npc_cells(info.key, [guard]) == set()  # listed: the live list is used instead
+    world.observe(info, [], 5, 4)
+    assert world.fogged_npc_cells(info.key, []) == {(13, 3)}
+    world.observe(info, [], 10, 4)                             # close enough to see the cell: it left
+    assert world.fogged_npc_cells(info.key, []) == set()
+
+
+def test_wandering_npc_is_not_remembered() -> None:
+    info = room(width=16, height=6)
+    world = World()
+    world.observe(info, [Npc(index=1, x=8, y=2, sprite=7, moving=True)], 2, 2)
+    assert world.fogged_npc_cells(info.key, []) == set()
+
+
+def test_fogged_npc_keeps_the_door_unreachable_for_the_planner() -> None:
+    info = room(width=16, height=6)
+    world = World()
+    world.observe(info, [Npc(index=3, x=13, y=3, sprite=56)], 7, 4)
+    blocked = world.fogged_npc_cells(info.key, [])
+    near = {(13, 3)}
+    dist, _ = bfs(info, (5, 4), set(), {(13, 3)})
+    assert (13, 3) in dist
+    dist, _ = bfs(info, (5, 4), blocked, near)
+    assert (13, 3) not in dist

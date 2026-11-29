@@ -19,12 +19,14 @@ ExitKey = tuple[Any, ...]     # ("warp", map, cell) | ("conn", map, direction) |
 DIALOG_WINDOW = 120           # ticks between the dialog opening and the player being handed back
 WALK_WINDOW = 2               # the dialog must open this many ticks after a walk step at most
 CONFIRM_FRAMES = 240          # no battle may start this long after hand-back (trainers talk first)
+STRIKES_TO_LOCK = 2           # push-backs of the same exit (same badge count) before it is locked
 
 
 class GateTracker:
     def __init__(self) -> None:
         self.locked: dict[ExitKey, int] = {}      # exit -> badge count when it turned us away
         self.pending: dict[str, Any] | None = None
+        self.strikes: dict[ExitKey, list[int]] = {}   # exit -> [badge count, push-backs seen]
 
     # ---- queries
     def is_locked(self, key: ExitKey, badges: int) -> bool:
@@ -38,6 +40,19 @@ class GateTracker:
         return gone
 
     # ---- events
+    def strike(self, key: ExitKey, badges: int) -> bool:
+        """Count a push-back of ``key``; True once it happened ``STRIKES_TO_LOCK`` times at this badge count.
+
+        A guard turns the player back every time it is tried again; a story cutscene (a tutorial, an
+        NPC that walks the player a step back) only plays once. One push-back is not enough to
+        close an exit, or the way to the next town gets locked by its own introduction event."""
+        strikes = self.__dict__.setdefault("strikes", {})  # tracker pickled before strikes existed
+        record = strikes.get(key)
+        if record is None or record[0] != badges:
+            record = strikes[key] = [badges, 0]
+        record[1] += 1
+        return bool(record[1] >= STRIKES_TO_LOCK)
+
     def lock(self, key: ExitKey, badges: int) -> bool:
         if self.locked.get(key) == badges:
             return False

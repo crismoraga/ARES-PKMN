@@ -428,6 +428,12 @@ class UniversalAgent:
         return None
 
     def gate_lock(self, exit_key: tuple[Any, ...], badges: int) -> None:
+        if self.gates.is_locked(exit_key, badges):
+            return
+        if not self.gates.strike(exit_key, badges):
+            self.log(f"{self.ad.map_name(exit_key[1]) if len(exit_key) > 1 else '?'}: posible guardia en "
+                     f"{exit_key[0]} (1 rechazo, se confirma al repetirse)")
+            return
         if not self.gates.lock(exit_key, badges):
             return
         self.stats["gate_locks"] = self.stats.get("gate_locks", 0) + 1
@@ -1210,7 +1216,7 @@ class UniversalAgent:
         memory = self.world.observe(info, npcs, snap.x, snap.y)
         if self.anti_stuck(snap, info):
             return
-        npc_cells = {(n.x, n.y) for n in npcs}
+        npc_cells = {(n.x, n.y) for n in npcs} | self.world.fogged_npc_cells(info.key, npcs)
         blocked = (self.world.blocked_cells(info.key) | npc_cells) - {cell}
         targets = self.local_targets(snap, info, npcs)
         goals: set[Cell] = set()
