@@ -22,6 +22,7 @@ import importlib
 import json
 import pickle
 import random
+import re
 import time
 import unicodedata
 from collections import deque
@@ -38,6 +39,7 @@ from .world import PASSABLE, Cell, Target, World, bfs, blocking_npc, edge_cells,
 
 STRONG = {"event": 1.0, "new_map": 1.0, "party": 3.0, "item": 2.0, "badge": 10.0, "win": 0.5, "level": 0.3,
           "heal": 0.2}
+STRONG_KINDS = frozenset({"event", "new_map", "party", "item", "badge"})  # gains that count as story progress
 PINGPONG_HOPS = 6        # map transitions inspected by the cycle detector
 PINGPONG_TICKS = 500     # ...when they all happened within this many ticks
 PLAN_TICKS = 2500        # a multi-map trip is abandoned after this many ticks
@@ -62,11 +64,25 @@ FAIL_TABU_DOUBLINGS = 3  # a failing exit is tabu 3000 * 2^n ticks, n capped her
 UNBLOCK_TABU = 4000      # ticks a blocker that never moved is left alone
 BLOCKER_GIVEUPS = 2      # give-ups on the same unmoved blocker (separate visits, same badge count) that close its exits
 LOW_PP_FRACTION = 0.15   # damaging-move PP left below which the team needs a Pokemon Center
+PINGPONG_MAPS = 3        # the cycle detector fires for up to this many distinct maps (A<->B, or a hub A with two spokes)
+DEAD_ENTRIES = 40        # map entries with no new transition / story gain before a small region is judged a dead end
+DEAD_MIN_VISITS = 3      # ...maps entered at least this often in that window are the dead-end cluster
+DEAD_MAX_MAPS = 6        # a window spread over more maps than this is a journey, not a cluster
+RELEASE_COOLDOWN = 4000  # ticks between two reopenings of guard-locked exits when no target is left
+HINT_COOLDOWN = 3000     # ticks between two story detours started by a place named in a push-back dialog
+NAME_STOPWORDS = frozenset({"de", "del", "la", "el", "los", "las", "en", "a", "al", "of", "the", "at", "in"})
+DEAD_STALLS = 2          # stuck level 3 episodes in one map without gain that make the map a dead end
 
 
 def fold(text: str) -> str:
     """Lowercase without accents (matching of Spanish text)."""
     return "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+
+
+def skeleton(text: str) -> str:
+    """Words without vowels or odd glyphs: dialog text has accents the font maps to junk ('POK?MON')."""
+    words = (re.sub(r"[aeiou]|[^a-z0-9]", "", w) for w in fold(text).split() if w not in NAME_STOPWORDS)
+    return " ".join(w for w in words if w)
 
 
 def attack_pp_fraction(party: "tuple[MonInfo, ...] | list[MonInfo]") -> float:
@@ -191,6 +207,17 @@ class UniversalAgent:
         # (map, npc) -> {"badges", "pos", "giveups", "closed"}: persistent blockers; survives amnesty/reloads
         self.blockers: dict[tuple[MapKey, int], dict[str, Any]] = {}
         self.unreached_keys: dict[tuple[Any, ...], dict[Cell, Direction | None]] = {}  # exit key -> goals
+        # Dead-end clusters (Ruinas de Alfa: chambers of Unown puzzles): maps whose frontier is worth nothing for the
+        # current badge count after many entries without a new transition or story gain. map -> badge count.
+        self.dead_maps: dict[MapKey, int] = {}
+        self.dead_now: set[MapKey] = set()        # dead maps plus unvisited ones reachable only through them (per tick)
+        self.strong_events = 0                    # story gains (event / new map / item / party / badge)
+        self.window_mark: tuple[int, int] = (0, 0)  # (strong_events, known transitions) when the entry window began
+        self.window_entries: dict[MapKey, int] = {}
+        self.stall3: dict[MapKey, int] = {}       # stuck level 3 episodes per map since the last story gain
+        self.stall3_mark = 0
+        self.hint_tick = -10**9
+        self.release_tick = -10**9
 
     # ================================================================== infrastructure
     def log(self, text: str) -> None:
@@ -311,6 +338,9 @@ class UniversalAgent:
                 self.log(f"Medalla nueva: se reabre la salida {gone[0]} de {self.ad.map_name(gone[1])}")
             self.gain("badge", snap.badges - prev.badges, snap, f"MEDALLA obtenida (total {snap.badges})")
             self.amnesty(f"medalla {snap.badges}")
+            self.dead_maps.clear()
+            self.window_entries.clear()
+            self.stall3.clear()
             self.push_tries.clear()
             self.bad_goals.clear()
             gym = snap.map if self.ad.is_gym(snap.map) else self.gym_goal
@@ -344,6 +374,11 @@ class UniversalAgent:
         self.progress += weight
         if kind != "level":
             self.progress_events += 1
+        if kind in STRONG_KINDS:
+            self.strong_events += 1
+        if kind in ("event", "party", "item") and self.detour is not None and self.detour.get("gate_map") is not None:
+            self.unlock_scene(self.detour["gate_map"])
+            self.detour["gate_map"] = None
         self.progress_tick = self.tick
         self.weak_tick = self.tick
         if kind in ("event", "item", "party", "badge"):
@@ -411,6 +446,7 @@ class UniversalAgent:
             self.fail_count.pop(transition, None)
         self.visit_links = {}
         self.stats["maps"] = len(self.world.visited_maps)
+        self.note_window_entry(snap.map)
         # Travel plan: a multi-map trip keeps its destination across intermediate maps (hysteresis),
         # otherwise every map re-decides from scratch and the agent oscillates on the border.
         locked = self.plan is not None and self.plan.get("locked", False)
@@ -480,6 +516,8 @@ class UniversalAgent:
     def gate_lock(self, exit_key: tuple[Any, ...], badges: int) -> None:
         if self.gates.is_locked(exit_key, badges) or self.crossed_before(exit_key):
             return
+        if len(exit_key) > 1:
+            self.hint_detour(exit_key[1])
         if not self.gates.strike(exit_key, badges):
             self.log(f"{self.ad.map_name(exit_key[1]) if len(exit_key) > 1 else '?'}: posible guardia en "
                      f"{exit_key[0]} (1 rechazo, se confirma al repetirse)")
@@ -500,8 +538,9 @@ class UniversalAgent:
         recent = list(self.transitions)[-PINGPONG_HOPS:]
         if len(recent) < PINGPONG_HOPS or recent[-1][0] - recent[0][0] > PINGPONG_TICKS:
             return
-        pair = {recent[-1][2], recent[-1][3]}
-        if any({r[2], r[3]} != pair for r in recent) or recent[0][4] != self.progress_events:
+        # A<->B, or a hub with two spokes (A->B->A->C->A->B: Ruinas de Alfa's courtyard): all hops inside <= 3 maps.
+        pair = {m for r in recent for m in (r[2], r[3])}
+        if len(pair) > PINGPONG_MAPS or recent[0][4] != self.progress_events:
             return
         names = " <-> ".join(self.ad.map_name(k) for k in sorted(pair))
         self.stats["pingpong"] = self.stats.get("pingpong", 0) + 1
@@ -512,6 +551,64 @@ class UniversalAgent:
         self.transitions.clear()
         self.plan = None
         self.stuck_events.append({"kind": "pingpong", "frame": self.ad.frame_count, "maps": sorted(pair)})
+
+    # ================================================================== dead-end clusters
+    def known_transitions(self) -> int:
+        return sum(len(m.warps_used) + len(m.connections_used) for m in self.world.maps.values())
+
+    def note_window_entry(self, key: MapKey) -> None:
+        """Count map entries since the last gain; a small set of maps that soaks up many of them is a dead end.
+
+        A gain = story progress (event, new map, item, party, badge) or a transition used for the first time
+        (a Mt. Moon ladder). Entries after that with nothing learned are the agent re-walking the same
+        doors: Ruinas de Alfa's chambers (puzzle rooms) kept it for 400k frames, 389 entries into one hall."""
+        mark = (self.strong_events, self.known_transitions())
+        if mark != self.window_mark:
+            self.window_mark = mark
+            self.window_entries.clear()
+        counts = self.window_entries
+        counts[key] = counts.get(key, 0) + 1
+        if sum(counts.values()) < DEAD_ENTRIES:
+            return
+        repeated = {k for k, c in counts.items() if c >= DEAD_MIN_VISITS}
+        # Route 32 shows up in the window too (the way into the ruins) but it is open world with a frontier of its
+        # own: only warp-linked interiors (no edge connections) can be a dead end.
+        cluster = {k for k in repeated if not self.world.mem(k).connections}
+        covered = sum(counts[k] for k in repeated)
+        counts.clear()
+        if 2 <= len(cluster) <= DEAD_MAX_MAPS and covered >= 0.8 * DEAD_ENTRIES:
+            self.mark_dead(cluster, "entradas repetidas sin avance")
+
+    def mark_dead(self, maps: "set[MapKey] | frozenset[MapKey]", why: str) -> None:
+        fresh = [k for k in maps if self.dead_maps.get(k) != self.cur_badges]
+        if not fresh:
+            return
+        for key in fresh:
+            self.dead_maps[key] = self.cur_badges
+        self.stats["dead_ends"] = self.stats.get("dead_ends", 0) + 1
+        names = ", ".join(sorted(self.ad.map_name(k) for k in fresh))
+        self.log(f"Region sin salida ({why}): {names}; su frontera deja de valer hasta la siguiente medalla")
+        self.stuck_events.append({"kind": "dead_end", "frame": self.ad.frame_count, "maps": sorted(fresh)})
+        self.plan = None
+        self.target = None
+
+    def dead_active(self, key: MapKey) -> bool:
+        """The map's frontier (new doors, coverage) is worthless: it is part of a dead end for this badge count."""
+        return self.dead_maps.get(key) == self.cur_badges and not self.dead_exempt(key)
+
+    def dead_exempt(self, key: MapKey) -> bool:
+        return (key == self.gym_goal or (self.return_mode is not None and key in self.return_mode["targets"])
+                or (self.detour is not None and key == self.detour["dest"]))
+
+    def refresh_dead(self, parents_of: dict[MapKey, list[MapKey]]) -> None:
+        """``dead_now``: dead maps plus the never-entered maps whose every known parent is dead."""
+        dead = {k for k, badges in self.dead_maps.items() if badges == self.cur_badges and not self.dead_exempt(k)}
+        now = set(dead)
+        if dead:
+            for key, parents in parents_of.items():
+                if key not in dead and self.world.mem(key).visits == 0 and all(p in dead for p in parents):
+                    now.add(key)
+        self.dead_now = now
 
     def on_heal(self, prev: Snapshot, snap: Snapshot) -> None:
         via = "other"
@@ -1314,6 +1411,23 @@ class UniversalAgent:
                 if score > best_score:
                     best_score, best, best_goal = score, blocker, goal
         if best is None or best_goal is None:
+            if self.dead_now:
+                self.log("Sin objetivos fuera de las regiones sin salida: se reabren")
+                self.dead_maps.clear()
+                self.dead_now = set()
+                self.window_entries.clear()
+                return
+            keep = {tuple(k) for record in self.blockers.values() for k in record["closed"]}
+            soft = [k for k in self.gates.locked if tuple(k) not in keep]
+            if soft and self.tick - self.release_tick > RELEASE_COOLDOWN:
+                # Every road is shut by a guard verdict: a verdict can be a cutscene (Route 32), try them again.
+                self.release_tick = self.tick
+                for key in soft:
+                    del self.gates.locked[key]
+                self.gates.strikes.clear()
+                self.log(f"Sin objetivos alcanzables: se reintentan {len(soft)} salidas cerradas por guardias")
+                return
+        if best is None or best_goal is None:
             self.goal = "Explorar al azar (sin objetivos alcanzables)"
             self.random_step(snap, info)
             return
@@ -1463,9 +1577,55 @@ class UniversalAgent:
             if best is None or memory.story > best[0]:
                 best = (memory.story, key)
         if best is not None:
-            self.detour = {"dest": best[1], "since": self.tick, "arrived": False}
-            self.plan = {"dest": best[1], "since": self.tick, "locked": True}
-            self.log(f"Salida bloqueada por una escena: se vuelve a {self.ad.map_name(best[1])} (historia)")
+            self.start_detour(best[1], "Salida bloqueada por una escena")
+
+    def start_detour(self, dest: MapKey, why: str, gate_map: MapKey | None = None) -> None:
+        self.detour = {"dest": dest, "since": self.tick, "arrived": False, "gate_map": gate_map}
+        self.plan = {"dest": dest, "since": self.tick, "locked": True}
+        self.log(f"{why}: se vuelve a {self.ad.map_name(dest)} (historia)")
+
+    def hinted_map(self, here: MapKey) -> MapKey | None:
+        """A visited map the last dialog sent us to ('...te espera en el CENTRO POKEMON'), nearest first.
+
+        A scripted NPC that pushes the player back (Route 32's 'Espera! Por que corres?') names the place where
+        the story goes on. Matched on the map's name: its leading words (at least two, 'centro pokemon') must
+        appear in the text."""
+        text = " " + " ".join(skeleton(line) for line in list(self.recent_lines)[-8:]) + " "
+        if len(text) < 8:
+            return None
+        routes = self.world.route(here)
+        best: tuple[float, MapKey] | None = None
+        for key, memory in self.world.maps.items():
+            if key == here or memory.visits == 0 or key not in routes:
+                continue
+            words = [w for w in fold(self.ad.map_name(key)).split() if w not in NAME_STOPWORDS]
+            if not words or words[0] in ("mapa", "casa"):
+                continue
+            tokens = [t for t in (skeleton(w) for w in words) if t]
+            hit = len(tokens) >= 2 and any(" " + " ".join(tokens[:n]) + " " in text for n in range(len(tokens), 1, -1))
+            if hit and (best is None or routes[key][0] < best[0]):
+                best = (float(routes[key][0]), key)
+        return best[1] if best is not None else None
+
+    def hint_detour(self, here: MapKey) -> None:
+        if self.detour_active() or self.tick - self.hint_tick < HINT_COOLDOWN:
+            return
+        dest = self.hinted_map(here)
+        if dest is None:
+            return
+        self.hint_tick = self.tick
+        self.start_detour(dest, f"El dialogo que nos devolvio nombra un lugar", gate_map=here)
+
+    def unlock_scene(self, gate_map: MapKey) -> None:
+        """Story progress after a detour started by a push-back: the exits of that map were not badge guards."""
+        keep = {tuple(k) for record in self.blockers.values() for k in record["closed"]}
+        gone = [k for k in self.gates.locked if len(k) > 1 and k[1] == gate_map and tuple(k) not in keep]
+        for key in gone:
+            del self.gates.locked[key]
+        for key in [k for k in self.gates.strikes if len(k) > 1 and k[1] == gate_map]:
+            del self.gates.strikes[key]
+        if gone:
+            self.log(f"Avance de historia tras el desvio: se reabren {len(gone)} salidas de {self.ad.map_name(gate_map)}")
 
     def detour_active(self) -> bool:
         if self.detour is not None and self.tick - self.detour["since"] > DETOUR_TICKS:
@@ -1540,10 +1700,13 @@ class UniversalAgent:
                 if stands:
                     out.append(Target(key=("heal_probe", info.key, npc.index), kind="heal_probe", value=4.0,
                                       goals=dict(stands), interact=True, npc=npc.index))
+        dead = self.dead_active(info.key)
         for (wx, wy), dest in memory.warps.items():
             used = (wx, wy) in memory.warps_used
             if self.gates.is_locked(("warp", info.key, (wx, wy)), snap.badges):
                 continue
+            if dead:
+                continue  # a dead end's doors lead nowhere new: leave it through a route to a live map
             if dest is not None and not used:
                 # The door we arrived through leads back where we came from: nothing to discover.
                 arrived = memory.arrivals.get(f"warp:{dest[0]}.{dest[1]}")
@@ -1560,7 +1723,7 @@ class UniversalAgent:
                               goals={(wx, wy): None}))
         for direction, dest in memory.connections.items():
             if direction in memory.connections_used or self.gates.is_locked(("conn", info.key, direction),
-                                                                            snap.badges):
+                                                                            snap.badges) or dead:
                 continue
             unvisited = self.world.mem(dest).visits == 0
             cells = self.world.crossing_goals(info, direction)  # type: ignore[arg-type]
@@ -1614,7 +1777,7 @@ class UniversalAgent:
                               goals={c: None for c in memory.grass}))
         unvisited_cells = [(int(x), int(y)) for y, x in zip(*np.isin(info.grid, list(PASSABLE)).nonzero())
                            if (int(x), int(y)) not in memory.visited]
-        if unvisited_cells and not self.gates.is_locked(("coverage", info.key), snap.badges):
+        if unvisited_cells and not dead and not self.gates.is_locked(("coverage", info.key), snap.badges):
             if len(unvisited_cells) > 600:
                 unvisited_cells = self.rng.sample(unvisited_cells, 600)
             out.append(Target(key=("coverage", info.key), kind="coverage",
@@ -1628,6 +1791,8 @@ class UniversalAgent:
         if key == self.gym_goal and not heal_mode and not probe:
             return GYM_VALUE  # the newest gym, team ready: the badge is the next story step
         if memory is None or memory.visits == 0:
+            if key in self.dead_now:
+                return 0.0  # only reachable through a dead end
             return kb.target_value("new_map") * (0.3 if heal_mode else 1.0)
         if heal_mode:
             return 5.0 if any(s["map"] == key for s in self.heal_spots) else 0.0
@@ -1646,13 +1811,14 @@ class UniversalAgent:
             elif self.progress_events > last and not is_item and not self.is_tabu(("retalk", key, index)):
                 importance = 1.0 + min(3.0, memory.talk_gain.get(index, 0.0)) + min(2.0, 0.2 * memory.story)
                 best = max(best, kb.target_value("retalk") * importance * self.return_boost(key))
+        dead = key in self.dead_now
         for cell, dest in memory.warps.items():
-            if (cell not in memory.warps_used and dest is None and not self.is_tabu(("warp", key, cell))
+            if (cell not in memory.warps_used and dest is None and not self.is_tabu(("warp", key, cell)) and not dead
                     and not self.gates.is_locked(("warp", key, cell), self.cur_badges)):
                 best = max(best, kb.target_value("new_map"))
         if train and memory.grass:
             best = max(best, 2.0)
-        if (memory.visited and memory.walkable and len(memory.visited) < 0.5 * memory.walkable
+        if (not dead and memory.visited and memory.walkable and len(memory.visited) < 0.5 * memory.walkable
                 and not self.is_tabu(("coverage", key))
                 and not self.gates.is_locked(("coverage", key), self.cur_badges)):
             best = max(best, kb.target_value("coverage"))
@@ -1695,13 +1861,15 @@ class UniversalAgent:
         if self.came_from is not None and self.came_from[0] in routes and self.tick - self.came_from[1] < BACKTRACK_TICKS:
             back_via = routes[self.came_from[0]][1]
         order: dict[MapKey, int] = {k: i for i, k in enumerate(self.world.visited_maps)}
-        for known, memory in list(self.world.maps.items()):
-            if known in order:
-                continue  # never entered: as recent as the newest visited map that leads to it
-            parents = [order[k] for k, m in self.world.maps.items() if k in order
-                       and (known in m.warps.values() or known in m.connections.values())]
-            if parents:
-                order[known] = max(parents)
+        parents_of: dict[MapKey, list[MapKey]] = {}
+        for k, m in self.world.maps.items():
+            if k in order:
+                for dest in {*m.warps.values(), *m.connections.values()}:
+                    if dest is not None and dest not in order:
+                        parents_of.setdefault(dest, []).append(k)
+        for known, parents in parents_of.items():
+            order[known] = max(order[k] for k in parents)  # never entered: as recent as its newest visited parent
+        self.refresh_dead(parents_of)
         for key, (cost, via) in routes.items():
             if key == info.key or via is None or self.is_tabu(("route", key)):
                 continue
@@ -1960,6 +2128,14 @@ class UniversalAgent:
                 self.stuck_level = 0
                 return True
         self.log("Atasco nivel 3: recargar el ultimo estado bueno")
+        # Stuck level 3 again in the same map with no story gain in between: the map holds nothing for us.
+        # (Not the amnesty below: it lifts tabus, which is how a dead end's doors came back into play.)
+        if self.stall3_mark != self.strong_events:
+            self.stall3.clear()
+            self.stall3_mark = self.strong_events
+        self.stall3[snap.map] = self.stall3.get(snap.map, 0) + 1
+        if self.stall3[snap.map] >= DEAD_STALLS and not self.world.mem(snap.map).connections:
+            self.mark_dead({snap.map}, "atascos repetidos sin avance")  # (open world has a frontier of its own)
         if self.target is not None:
             self.set_tabu(self.target.key, 6000)
         if self.lastgood is not None:
@@ -2004,7 +2180,8 @@ class UniversalAgent:
     # ================================================================== persistence / reporting
     MEMORY_FIELDS = ("world", "tick", "heal_spots", "milestones", "flags", "return_mode", "unresolved_quest",
                      "stats", "timeline", "progress", "progress_events", "train_level", "stuck_log",
-                     "stuck_events", "tabu", "fail_count", "gyms_cleared", "gym_locked", "gym_need", "gates", "detour", "blockers")
+                     "stuck_events", "tabu", "fail_count", "gyms_cleared", "gym_locked", "gym_need", "gates", "detour", "blockers",
+                     "dead_maps")
 
     def save_state_file(self, name: str) -> None:
         """Savestate plus the agent's memory (map graph, heal spots, quests) so a run can resume as itself."""
