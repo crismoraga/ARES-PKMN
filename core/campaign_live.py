@@ -152,6 +152,8 @@ def goal_text(directive: Mapping[str, Any], next_milestone: str = "") -> str:
         return "Comprar objetos (Pociones / Poké Balls) en la Tienda"
     if mode == "TEACH_FIELD_MOVE":
         return "Enseñar un movimiento de campo (MO) a un miembro del equipo" + (f" para: {target}" if target else "")
+    if mode == "PC_SWAP":
+        return "Sacar del PC un Pokémon que pueda aprender la MO" + (f" para: {target}" if target else "")
     if mode == "EXECUTE_PUZZLE":
         puzzle = str(directive.get("puzzle") or "").replace("_", " ")
         return f"Resolver el puzle {puzzle}".strip() + (f" ({target})" if target else "")

@@ -839,7 +839,8 @@ class FieldMenuController:
                 self.last_result = "timeout"
             else:
                 party = self.bridge.get_decrypted_player_party()
-                if request.move in party[request.party_index]["moves"]:
+                # The party count byte can read short for one frame inside the party menu.
+                if request.party_index < len(party) and request.move in party[request.party_index]["moves"]:
                     self.pending = None
                     self._closing = True
                     self.last_result = "learned"

@@ -57,6 +57,7 @@ from core.navigation.trainer_sight import undefeated_sights
 from core.navigation.warp_topology import HierarchicalWarpGraph, WarpTransition
 from core.observations import OpponentKnowledge, encode_battle, encode_world_state, player_party_in_battle_order
 from core.planner.gflownet_team import TeamCandidate, TeamSynthesisGFlowNet
+from core.pc_swap import PCSwapController, PCSwapRequest
 from core.planner.htn_planner import HTNCampaignPlanner
 from core.planner.readiness import ENGAGE_HP_FRACTION, ENGAGE_PP_FRACTION, attribute_defeat, best_attack_pp
 from core.planner.team_training import desired_lead, switch_in_target
@@ -355,6 +356,12 @@ class AresAutonomousOrchestrator:
             self.mart = MartController(bridge, self.game, {name: symbol.address for name, symbol in self._symbols.items()},
                                        self._item_price, self.topology.catalog.constants)
         self._shopping = False
+        # PC swap: withdraw a stored HM-capable species through the real PC screens.
+        self.pc_swap: PCSwapController | None = None
+        if self.native and self.game == "firered":
+            self.pc_swap = PCSwapController(bridge, self.game)
+        self._pc_swap_failures = 0
+        self._pc_swap_spent: tuple[int, int] | None = None  # (target pid, frame) of the last finished request
         # Learned Pokemon knowledge: the type chart (shared by both games) and
         # what each objective's trainer brought, for counter-preparation.
         self.shared = SharedKnowledge(self.checkpoint_dir.parent / "shared_knowledge.json"
@@ -511,6 +518,64 @@ class AresAutonomousOrchestrator:
             self.mart.reset()
             self._directive_signature = ()
         return False
+
+    def _pc_swap_cycle(self) -> bool:
+        """Own the keys through the PC screens; a PC_SWAP directive starts a request.
+
+        The orchestrator walks to the tile beside the PC and faces it; the controller takes
+        over once the PC script runs and ends with the party observed in RAM.
+        """
+        ctl = self.pc_swap
+        if ctl is None:
+            return False
+        directive = self._last_directive
+        plan = directive.get("pc_swap") if directive.get("mode") == "PC_SWAP" else None
+        if ctl.request is not None and not ctl.started and (
+                not isinstance(plan, dict) or int(plan["target_pid"]) != ctl.request.target_pid or
+                plan.get("deposit_pid") != ctl.request.deposit_pid):
+            ctl.cancel()  # the plan moved on (healing, another deposit) before the PC was reached
+        if ctl.request is None:
+            if not isinstance(plan, dict):
+                return False
+            spent = self._pc_swap_spent
+            if spent is not None and spent[0] == int(plan["target_pid"]) and self.bridge.frame_count - spent[1] < 1200:
+                return False  # the directive is still the one from before the finished swap
+            dest = directive["dest"]
+            ctl.begin(PCSwapRequest(int(plan["target_species"]), int(plan["target_pid"]), plan.get("deposit_pid"),
+                                    stand=(int(dest[0]), int(dest[1]), int(dest[2][0]), int(dest[2][1])),
+                                    face=int(directive["face_direction"])))
+            self._record("pc_swap_planned", target=plan["target_species"], box=plan["box"], slot=plan["slot"],
+                         deposit_pid=plan.get("deposit_pid"), map=[int(dest[0]), int(dest[1])])
+        if not ctl.started:
+            coords = self.bridge.get_player_coords_and_map()
+            assert ctl.request is not None and ctl.request.stand is not None
+            if (coords["map_group"], coords["map_num"], coords["x"], coords["y"]) != ctl.request.stand:
+                return False  # still walking to the PC
+        keys = ctl.keys()
+        result = ctl.result
+        if result is not None:
+            if not result.success:
+                self._pc_swap_failures += 1
+                self.planner.pc_swap_cooldown_until = self.bridge.frame_count + (
+                    50_000 if self._pc_swap_failures < 2 else 10 ** 9)
+            try:
+                party = [int(mon["species"]) for mon in self.bridge.get_decrypted_player_party()]
+            except ValueError:  # a party record mid-update: the result is what matters
+                party = []
+            self._record("pc_swap_result", success=result.success, reason=result.reason, frames=result.frames,
+                         party=party)
+            assert ctl.request is not None
+            self._pc_swap_spent = (int(ctl.request.target_pid or -1), self.bridge.frame_count)
+            ctl.cancel()
+            self._directive_signature = ()
+            self.movement.clear()
+            self.bridge.set_hardware_keys(0)
+            return True
+        if keys is None:
+            return False
+        self.movement.clear()
+        self.bridge.set_hardware_keys(keys)
+        return True
 
     def _next_floor_switch(self, current_map: tuple[int, int], coords: Mapping[str, int],
                            astar: GbaConstrainedAStar) -> tuple[list[tuple[int, int]], tuple[int, int]] | None:
@@ -1185,7 +1250,7 @@ class AresAutonomousOrchestrator:
         """
         if (not self.native or trainer or forced_switch or int(own.hp) <= 0 or
                 self._battle_escape_attempts >= 2 or self._last_directive.get("mode") not in
-                ("EXECUTE_MILESTONE", "TEACH_FIELD_MOVE", "HEAL_POKECENTER")):
+                ("EXECUTE_MILESTONE", "TEACH_FIELD_MOVE", "HEAL_POKECENTER", "PC_SWAP")):
             return None
         if scripted_wild_battle(self.bridge):
             # Story encounters (FR ghost Marowak, legendaries, Regis) re-trigger or
@@ -2024,6 +2089,8 @@ class AresAutonomousOrchestrator:
             self._observe_pushback(self.bridge.get_player_coords_and_map())
             self._observe_objective_talk()
             if self._mart_cycle():
+                return
+            if self._pc_swap_cycle():
                 return
         # An interrupted battle/field operation may leave a native menu open.
         # Never feed path directions into its cursors or mistake those frames
