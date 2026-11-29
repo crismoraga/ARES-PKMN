@@ -373,7 +373,8 @@ class World:
         return bool(counts[1] >= 3 and counts[1] > 5 * counts[0])
 
     def route(self, start: MapKey, hop_cost: float = 25.0, entry: str | None = None,
-              skip: "set[tuple[str, Any]] | None" = None, closed: "set[tuple[str, Any]] | None" = None
+              skip: "set[tuple[str, Any]] | None" = None, closed: "set[tuple[str, Any]] | None" = None,
+              shut: "set[tuple[Any, ...]] | None" = None
               ) -> dict[MapKey, tuple[float, tuple[str, Any] | None]]:
         """Dijkstra over (map, entry): cost to reach every known map and the first transition to take.
 
@@ -382,7 +383,10 @@ class World:
         reaches from where the player stands and ``closed`` exits of ``start`` that are tabu or locked
         by a guard (closed from any side, also when the route comes back to ``start`` later): routes go
         through the other exits instead of being dropped with the one first hop Dijkstra happened to
-        prefer (the Viridian Forest gate has two north door cells and only one of them opens)."""
+        prefer (the Viridian Forest gate has two north door cells and only one of them opens).
+        ``shut`` holds exits of ANY map, as ``(kind, map, data)``, that are closed for the current badge
+        count (guard locks, persistent blockers): no route crosses them, so a destination reachable only
+        through a closed exit (Route 37 behind the Sudowoodo of Route 36) is not offered at all."""
         out: dict[MapKey, tuple[float, tuple[str, Any] | None]] = {start: (0.0, None)}
         best: dict[tuple[MapKey, str | None], float] = {(start, entry): 0.0}
         heap: list[tuple[float, int, MapKey, str | None, tuple[str, Any] | None]] = [(0.0, 0, start, entry, None)]
@@ -395,6 +399,8 @@ class World:
                 if self.link_blocked(key, ent, via):
                     continue
                 if key == start and ((skip and first is None and via in skip) or (closed and via in closed)):
+                    continue
+                if shut and (via[0], key, via[1]) in shut:
                     continue
                 new_entry = self.entry_id(via[0], key, via[1])
                 new_cost = cost + hop_cost

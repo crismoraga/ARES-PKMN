@@ -60,6 +60,7 @@ DETOUR_TICKS = 6000      # a story detour is dropped after this many ticks
 AMNESTY_KEEP = 1500      # tabus with more ticks left than this are lifted by an amnesty (stuck level 3, new badge)
 FAIL_TABU_DOUBLINGS = 3  # a failing exit is tabu 3000 * 2^n ticks, n capped here (24000 at most)
 UNBLOCK_TABU = 4000      # ticks a blocker that never moved is left alone
+BLOCKER_GIVEUPS = 2      # give-ups on the same unmoved blocker (separate visits, same badge count) that close its exits
 LOW_PP_FRACTION = 0.15   # damaging-move PP left below which the team needs a Pokemon Center
 
 
@@ -187,6 +188,9 @@ class UniversalAgent:
         self.unblock: dict[tuple[MapKey, int], dict[str, Any]] = {}   # (map, npc) -> talks/wait state
         self.unreached_exits: list[dict[Cell, Direction | None]] = []  # goals of wanted exits no path reaches
         self.detour: dict[str, Any] | None = None  # story detour after a blocker give-up: {"dest", "since"}
+        # (map, npc) -> {"badges", "pos", "giveups", "closed"}: persistent blockers; survives amnesty/reloads
+        self.blockers: dict[tuple[MapKey, int], dict[str, Any]] = {}
+        self.unreached_keys: dict[tuple[Any, ...], dict[Cell, Direction | None]] = {}  # exit key -> goals
 
     # ================================================================== infrastructure
     def log(self, text: str) -> None:
@@ -1345,11 +1349,17 @@ class UniversalAgent:
 
         Talking to it once ('talked') is not the end: a column of trainers in a one-wide corridor
         (Route 30) lets you pass only after their dialogs / battles, so it becomes a target again."""
-        goals: set[Cell] = set()
+        wanted: dict[tuple[Any, ...], dict[Cell, Direction | None]] = {}
         for target in targets:
             if (target.kind == "new_map" and target.key[0] in ("warp", "conn") and not self.is_tabu(target.key)
                     and not any(c in dist for c in target.goals)):
-                goals.update(target.goals)
+                wanted[target.key] = dict(target.goals)
+        for exit_key, exit_goals in self.unreached_keys.items():
+            if not any(c in dist for c in exit_goals):
+                wanted.setdefault(exit_key, dict(exit_goals))
+        goals: set[Cell] = set()
+        for goal_map in wanted.values():
+            goals.update(goal_map)
         for exit_goals in self.unreached_exits:
             if not any(c in dist for c in exit_goals):
                 goals.update(exit_goals)
@@ -1358,7 +1368,8 @@ class UniversalAgent:
         walkers = self.world.wanderers(info.key)
         npc_cells: dict[Cell, int] = {c: -1 for c in self.world.fogged_npc_cells(info.key, npcs)}
         npc_cells.update({(n.x, n.y): n.index for n in npcs if n.index not in walkers})
-        index = blocking_npc(info, cell, self.world.blocked_cells(info.key), npc_cells, goals)
+        walls = self.world.blocked_cells(info.key)
+        index = blocking_npc(info, cell, walls, npc_cells, goals)
         if index is None or self.is_tabu(("unblock", info.key, index)):
             return None
         npc = next((n for n in npcs if n.index == index), None)
@@ -1366,6 +1377,8 @@ class UniversalAgent:
             return None
         state = self.unblock.setdefault((info.key, index), {"tries": 0, "waited": False, "pos": (npc.x, npc.y),
                                                             "sig": None, "total": 0})
+        # the exits this very NPC keeps shut: what a give-up closes for the current badge count
+        state["exits"] = [k for k, g in wanted.items() if blocking_npc(info, cell, walls, npc_cells, set(g)) == index]
         crowd = tuple(sorted((n.index, n.x, n.y) for n in npcs if n.index not in walkers and n.index != index))
         scene = state.get("sig") not in (None, crowd) and state.get("total", 0) < 3 * UNBLOCK_RETALKS
         if state["pos"] != (npc.x, npc.y) or scene:
@@ -1403,7 +1416,39 @@ class UniversalAgent:
             self.log(f"NPC {target.npc} no se aparta: se deja en paz {UNBLOCK_TABU} ticks")
             self.set_tabu(target.key, UNBLOCK_TABU)
             self.unblock.pop((info.key, target.npc), None)
+            if self.note_giveup(info, target.npc, state):
+                return  # persistent blocker: its exits are closed, no point in another story detour
             self.story_detour(info)
+
+    def note_giveup(self, info: MapInfo, npc: int, state: dict[str, Any]) -> bool:
+        """Count a give-up on a blocker; on the ``BLOCKER_GIVEUPS``-th (separate visits, NPC never moved, same
+        badge count) close the exits it keeps shut until the next badge.
+
+        The closure lives in :attr:`gates` (not in tabus), so neither amnesty nor a savestate reload
+        reopens it and :meth:`World.route` does not plan through it. Route 36's Sudowoodo is the case:
+        the way on is south (Route 32 -> Union Cave -> Azalea), not through the tree."""
+        badges = self.cur_badges
+        pos = state.get("pos")
+        record = self.blockers.get((info.key, npc))
+        if record is None or record["badges"] != badges or record["pos"] != pos:
+            record = self.blockers[(info.key, npc)] = {"badges": badges, "pos": pos, "giveups": 0, "closed": []}
+        record["giveups"] += 1
+        if record["giveups"] < BLOCKER_GIVEUPS:
+            return False
+        closed = [k for k in state.get("exits", []) if self.gates.lock(k, badges)]
+        record["closed"] = sorted({tuple(k) for k in record["closed"]} | {tuple(k) for k in closed}, key=str)
+        for exit_key in closed:
+            self.log(f"{self.ad.map_name(info.key)}: el NPC {npc} no se mueve tras {record['giveups']} visitas; "
+                     f"salida {exit_key[0]} {exit_key[2]} cerrada hasta la siguiente medalla")
+        self.stats["blocker_closures"] = self.stats.get("blocker_closures", 0) + len(closed)
+        self.target = None
+        return True
+
+    def closed_blocker(self, key: MapKey, npc: int) -> bool:
+        """A persistent blocker whose exits are closed for the current badge count: nothing to gain talking to it."""
+        record = self.blockers.get((key, npc))
+        return (record is not None and record["giveups"] >= BLOCKER_GIVEUPS and record["badges"] == self.cur_badges
+                and bool(record["closed"]))
 
     def story_detour(self, info: MapInfo) -> None:
         """A scripted blocker that never moves is a story gate: go where the story last advanced.
@@ -1527,7 +1572,7 @@ class UniversalAgent:
                               goals={c: direction for c in cells}))  # type: ignore[misc]
         for npc in npcs:
             stands = interaction_cells(info, npc.x, npc.y)
-            if not stands:
+            if not stands or self.closed_blocker(info.key, npc.index):
                 continue
             last = memory.talked.get(npc.index)
             if npc.is_item:
@@ -1592,7 +1637,8 @@ class UniversalAgent:
             return 0.0
         best = 0.0
         for index, (_, _, _, is_item) in memory.npcs.items():
-            if self.is_tabu(("npc", key, index)) or self.is_tabu(("item", key, index)):
+            if (self.is_tabu(("npc", key, index)) or self.is_tabu(("item", key, index))
+                    or self.closed_blocker(key, index)):
                 continue
             last = memory.talked.get(index)
             if last is None or (is_item and self.progress_events > last):
@@ -1632,8 +1678,10 @@ class UniversalAgent:
         # split map (Route 2) whose far exit is the plan gets left before anything is learned.
         settled = self.came_from is not None and self.tick >= self.settle_until
         self.unreached_exits = []
+        self.unreached_keys = {}
         unreached, closed = self.unusable_exits(snap, info, dist, entry, settled)
-        routes = self.world.route(info.key, entry=entry, skip=unreached, closed=closed)
+        shut = {k for k in self.gates.locked if k[0] in ("warp", "conn") and self.gates.is_locked(k, snap.badges)}
+        routes = self.world.route(info.key, entry=entry, skip=unreached, closed=closed, shut=shut)
         if self.gym_goal is not None and self.gym_goal != info.key:
             self.gym_cost = int(routes[self.gym_goal][0]) if self.gym_goal in routes else None
         spots = [routes[tuple(s["map"])][0] for s in self.heal_spots if tuple(s["map"]) in routes]
@@ -1726,6 +1774,7 @@ class UniversalAgent:
                 if self.world.link_blocked(info.key, entry, via):
                     self.log(f"{self.ad.map_name(info.key)}: salida {kind} {data} inalcanzable desde esta entrada")
             self.unreached_exits.append(goals)
+            self.unreached_keys[door] = goals
         return out, closed
 
     def fog_only_block(self, info: MapInfo, snap: Snapshot, goals: dict[Cell, Direction | None]) -> bool:
@@ -1955,7 +2004,7 @@ class UniversalAgent:
     # ================================================================== persistence / reporting
     MEMORY_FIELDS = ("world", "tick", "heal_spots", "milestones", "flags", "return_mode", "unresolved_quest",
                      "stats", "timeline", "progress", "progress_events", "train_level", "stuck_log",
-                     "stuck_events", "tabu", "fail_count", "gyms_cleared", "gym_locked", "gym_need", "gates", "detour")
+                     "stuck_events", "tabu", "fail_count", "gyms_cleared", "gym_locked", "gym_need", "gates", "detour", "blockers")
 
     def save_state_file(self, name: str) -> None:
         """Savestate plus the agent's memory (map graph, heal spots, quests) so a run can resume as itself."""
