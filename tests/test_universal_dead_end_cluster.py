@@ -53,7 +53,7 @@ def make_agent(tmp_path: Path) -> UniversalAgent:
     for key, warps in layout.items():
         memory = world.mem(key)
         memory.visits = 1
-        memory.visited = {(1, 1)}
+        memory.visited = {(x, 1) for x in range(20)}      # walked deep enough to be judged
         memory.walkable = 100
         memory.warps = dict(warps)
         memory.warps_used = {cell: dest for cell, dest in warps.items() if dest is not None and dest != UNSEEN}

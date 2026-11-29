@@ -59,6 +59,13 @@ UNBLOCK_WAIT_FRAMES = 360  # then wait this long (scripted movement), talk once 
 DETOUR_BOOST = 12.0      # score multiplier of the story-detour destination (independent of the story_return belief)
 DETOUR_VALUE = 3.0       # minimum pending value of that destination (it may have nothing 'new' left)
 DETOUR_TICKS = 6000      # a story detour is dropped after this many ticks
+DETOUR_SWEEP_MAX = 6     # maps a blocker's story sweep visits (nearest untalked work first) before giving up
+SWEEP_RADIUS = 75.0      # route cost (3 hops) around the blocked map within which the sweep looks for work
+FRESH_TICKS = 700        # a map entered for the first time gets this long before routes elsewhere outbid its own work
+FRESH_DAMP = 0.25        # score factor of remote routes while the map just discovered still has work
+NPC_SHUT_TICKS = 1000    # an exit a standing NPC walls off is not planned through (from any map) for this long
+BLOCKER_REOPENS = 2      # times a story gain may reopen the closures of one blocker (a scene opens the way)
+DEAD_MIN_CELLS = 12      # a map must have been walked this far (distinct cells) to count as a dead end
 AMNESTY_KEEP = 1500      # tabus with more ticks left than this are lifted by an amnesty (stuck level 3, new badge)
 FAIL_TABU_DOUBLINGS = 3  # a failing exit is tabu 3000 * 2^n ticks, n capped here (24000 at most)
 UNBLOCK_TABU = 4000      # ticks a blocker that never moved is left alone
@@ -212,6 +219,8 @@ class UniversalAgent:
         # (map, npc) -> {"badges", "pos", "giveups", "closed"}: persistent blockers; survives amnesty/reloads
         self.blockers: dict[tuple[MapKey, int], dict[str, Any]] = {}
         self.unreached_keys: dict[tuple[Any, ...], dict[Cell, Direction | None]] = {}  # exit key -> goals
+        self.fresh: tuple[MapKey, int] | None = None  # (map, tick until) a map entered for the first time
+        self.npc_shut: dict[tuple[Any, ...], int] = {}  # exit (kind, map, data) a standing NPC walls off -> tick seen
         # Dead-end clusters (Ruinas de Alfa: chambers of Unown puzzles): maps whose frontier is worth nothing for the
         # current badge count after many entries without a new transition or story gain. map -> badge count.
         self.dead_maps: dict[MapKey, int] = {}
@@ -384,6 +393,7 @@ class UniversalAgent:
         if kind in ("event", "party", "item") and self.detour is not None and self.detour.get("gate_map") is not None:
             self.unlock_scene(self.detour["gate_map"])
             self.detour["gate_map"] = None
+            self.detour["sweep"] = False  # the scene played: back to the gate
         self.progress_tick = self.tick
         self.weak_tick = self.tick
         if kind in ("event", "item", "party", "badge"):
@@ -468,6 +478,7 @@ class UniversalAgent:
         self.ad.invalidate()
         name = self.ad.map_name(snap.map)
         if first:
+            self.fresh = (snap.map, self.tick + FRESH_TICKS)
             self.gain("new_map", 1, snap, f"Nuevo mapa: {name}")
         else:
             self.log(f"Entra a {name} ({why[:60]})")
@@ -584,8 +595,16 @@ class UniversalAgent:
         if 2 <= len(cluster) <= DEAD_MAX_MAPS and covered >= 0.8 * DEAD_ENTRIES:
             self.mark_dead(cluster, "entradas repetidas sin avance")
 
+    def deep_enough(self, key: MapKey) -> bool:
+        """The map has been walked far enough to judge it: a cave entered once or twice and left at the door
+        (Slowpoke Well behind Azalea's Rocket) has shown us nothing yet."""
+        memory = self.world.maps.get(key)
+        if memory is None:
+            return False
+        return len(memory.visited) >= min(DEAD_MIN_CELLS, max(memory.walkable, 1))
+
     def mark_dead(self, maps: "set[MapKey] | frozenset[MapKey]", why: str) -> None:
-        fresh = [k for k in maps if self.dead_maps.get(k) != self.cur_badges]
+        fresh = [k for k in maps if self.dead_maps.get(k) != self.cur_badges and self.deep_enough(k)]
         if not fresh:
             return
         for key in fresh:
@@ -1573,12 +1592,77 @@ class UniversalAgent:
         return (record is not None and record["giveups"] >= BLOCKER_GIVEUPS and record["badges"] == self.cur_badges
                 and bool(record["closed"]))
 
-    def story_detour(self, info: MapInfo) -> None:
-        """A scripted blocker that never moves is a story gate: go where the story last advanced.
+    def shut_exits(self, badges: int) -> set[tuple[Any, ...]]:
+        """Exits of ANY map no route may cross now: guard locks / persistent blockers for this badge count, and the
+        ones a standing NPC walled off a moment ago (Azalea's gym door behind its keeper: without this every house
+        door offered a 'fresh entry' to try the same door again, a loop of 'Viajar a Mapa 8.5')."""
+        for key in [k for k, t in self.npc_shut.items() if self.tick - t > NPC_SHUT_TICKS]:
+            del self.npc_shut[key]
+        shut = {k for k in self.gates.locked if k[0] in ("warp", "conn") and self.gates.is_locked(k, badges)}
+        return shut | set(self.npc_shut)
 
-        (Route 30's column of kids only leaves once Elm's lab has been visited again.) It sets its
-        own boost (:meth:`detour_boost`), so it does not depend on the story_return belief, and
-        heal modes only interrupt it when the team is really hurt."""
+    def map_work(self, key: MapKey) -> float:
+        """Story work a map still holds: NPCs never talked to, doors never tried; a known map never entered is
+        one piece of work in itself (the houses of a town)."""
+        memory = self.world.maps.get(key)
+        if memory is None:
+            return 0.0
+        if memory.visits == 0:
+            return 1.0
+        work = 0.0
+        for index in memory.npcs:
+            if (index in memory.talked or self.closed_blocker(key, index)
+                    or self.is_tabu(("npc", key, index)) or self.is_tabu(("item", key, index))):
+                continue
+            work += 1.0
+        for cell, dest in memory.warps.items():
+            if (cell in memory.warps_used or self.gates.is_locked(("warp", key, cell), self.cur_badges)
+                    or self.is_tabu(("warp", key, cell))):
+                continue
+            if dest is None or self.world.mem(dest).visits == 0:
+                work += 1.0
+        return work
+
+    def nearest_story_work(self, origin: MapKey, exclude: "set[MapKey] | frozenset[MapKey]" = frozenset(),
+                           radius: float | None = None) -> MapKey | None:
+        """The map (not ``origin``) with story work left that is closest by route cost, most work first.
+
+        Exits of ``origin`` that no path reaches (the Rocket in front of the well) or that are tabu / locked are
+        not used to get there, and ``radius`` bounds the route cost."""
+        shut = self.shut_exits(self.cur_badges)
+        skip = {(k[0], k[2]) for k in self.unreached_keys if k[1] == origin}
+        closed = {via for _, via in self.world.edges(origin)
+                  if self.is_tabu((via[0], origin, via[1]))}
+        routes = self.world.route(origin, entry=getattr(self, "entry", None), skip=skip, closed=closed, shut=shut)
+        # A map behind a door we cannot use is not 'near' just because a house offers another way back into town.
+        behind = {dest for dest, via in self.world.edges(origin) if via in skip or via in closed}
+        best: tuple[float, float, MapKey] | None = None
+        for key, (cost, via) in routes.items():
+            if key == origin or via is None or key in exclude or key in behind or self.is_tabu(("route", key)) or key in self.dead_now:
+                continue
+            if radius is not None and cost > radius:
+                continue
+            work = self.map_work(key)
+            if work <= 0:
+                continue
+            if best is None or (cost, -work) < (best[0], best[1]):
+                best = (cost, -work, key)
+        return best[2] if best is not None else None
+
+    def story_detour(self, info: MapInfo) -> None:
+        """A scripted blocker that never moves is a story gate: look for the scene that moves it.
+
+        First the NEAREST maps (by route cost) with story work left: NPCs never talked to, doors never tried
+        (Azalea: Kurt's house and the other houses). Only when the surroundings hold nothing does it go where
+        the story last advanced (Route 30's column of kids only leaves once Elm's lab has been visited
+        again). It sets its own boost (:meth:`detour_boost`), so it does not depend on the story_return
+        belief, and heal modes only interrupt it when the team is really hurt. A story gain on the way
+        reopens the exits this map's blockers had shut (:meth:`unlock_scene`)."""
+        near = self.nearest_story_work(info.key, radius=SWEEP_RADIUS)
+        if near is not None:
+            self.start_detour(near, "Salida bloqueada por una escena: trabajo pendiente cercano",
+                              gate_map=info.key, sweep=True)
+            return
         best: tuple[float, MapKey] | None = None
         for key, memory in self.world.maps.items():
             if key == info.key or memory.visits == 0 or memory.story <= 0 or self.is_tabu(("route", key)):
@@ -1586,12 +1670,23 @@ class UniversalAgent:
             if best is None or memory.story > best[0]:
                 best = (memory.story, key)
         if best is not None:
-            self.start_detour(best[1], "Salida bloqueada por una escena")
+            self.start_detour(best[1], "Salida bloqueada por una escena", gate_map=info.key)
 
-    def start_detour(self, dest: MapKey, why: str, gate_map: MapKey | None = None) -> None:
-        self.detour = {"dest": dest, "since": self.tick, "arrived": False, "gate_map": gate_map}
+    def start_detour(self, dest: MapKey, why: str, gate_map: MapKey | None = None, sweep: bool = False,
+                     swept: "list[MapKey] | None" = None) -> None:
+        self.detour = {"dest": dest, "since": self.tick, "arrived": False, "gate_map": gate_map,
+                       "sweep": sweep, "swept": list(swept or [])}
         self.plan = {"dest": dest, "since": self.tick, "locked": True}
         self.log(f"{why}: se vuelve a {self.ad.map_name(dest)} (historia)")
+
+    def continue_sweep(self, detour: dict[str, Any], here: MapKey) -> None:
+        """The sweep's map is done and no story gain reopened the gate: the next nearest map with work."""
+        swept = [*detour.get("swept", []), detour["dest"]]
+        if len(swept) >= DETOUR_SWEEP_MAX or detour.get("gate_map") is None:
+            return
+        nxt = self.nearest_story_work(detour["gate_map"], exclude=set(swept), radius=SWEEP_RADIUS)
+        if nxt is not None:
+            self.start_detour(nxt, "Barrido de historia", gate_map=detour["gate_map"], sweep=True, swept=swept)
 
     def hinted_map(self, here: MapKey) -> MapKey | None:
         """A visited map the last dialog sent us to ('...te espera en el CENTRO POKEMON'), nearest first.
@@ -1626,15 +1721,30 @@ class UniversalAgent:
         self.start_detour(dest, f"El dialogo que nos devolvio nombra un lugar", gate_map=here)
 
     def unlock_scene(self, gate_map: MapKey) -> None:
-        """Story progress after a detour started by a push-back: the exits of that map were not badge guards."""
-        keep = {tuple(k) for record in self.blockers.values() for k in record["closed"]}
+        """Story progress after a detour started by a push-back or a blocker: the exits of that map were not badge
+        guards. Blocker closures reopen too (at most ``BLOCKER_REOPENS`` times per blocker): the Rocket at
+        Azalea's well only steps aside once Kurt's scene has played."""
+        keep: set[tuple[Any, ...]] = set()
+        reopened = 0
+        for (blocker_map, npc), record in self.blockers.items():
+            if blocker_map == gate_map and record["closed"] and record.get("reopened", 0) < BLOCKER_REOPENS:
+                record["reopened"] = record.get("reopened", 0) + 1
+                for exit_key in record["closed"]:
+                    self.gates.locked.pop(tuple(exit_key), None)
+                reopened += len(record["closed"])
+                record.update(giveups=0, closed=[])
+                self.tabu.pop(("unblock", blocker_map, npc), None)
+                self.unblock.pop((blocker_map, npc), None)
+            else:
+                keep.update(tuple(k) for k in record["closed"])
         gone = [k for k in self.gates.locked if len(k) > 1 and k[1] == gate_map and tuple(k) not in keep]
         for key in gone:
             del self.gates.locked[key]
         for key in [k for k in self.gates.strikes if len(k) > 1 and k[1] == gate_map]:
             del self.gates.strikes[key]
-        if gone:
-            self.log(f"Avance de historia tras el desvio: se reabren {len(gone)} salidas de {self.ad.map_name(gate_map)}")
+        if gone or reopened:
+            self.log(f"Avance de historia tras el desvio: se reabren {len(gone) + reopened} salidas de "
+                     f"{self.ad.map_name(gate_map)}")
 
     def detour_active(self) -> bool:
         if self.detour is not None and self.tick - self.detour["since"] > DETOUR_TICKS:
@@ -1659,7 +1769,9 @@ class UniversalAgent:
                 del self.tabu[key]
             self.log(f"Desvio de historia: llegado a {self.ad.map_name(snap.map)}, se vuelve a hablar con todos")
         elif self.detour["arrived"] and snap.map != self.detour["dest"]:
-            self.detour = None
+            done, self.detour = self.detour, None
+            if done.get("sweep"):
+                self.continue_sweep(done, snap.map)
 
     def describe_goal(self, target: Target, info: MapInfo) -> str:
         kind = target.kind
@@ -1855,7 +1967,7 @@ class UniversalAgent:
         self.unreached_exits = []
         self.unreached_keys = {}
         unreached, closed = self.unusable_exits(snap, info, dist, entry, settled)
-        shut = {k for k in self.gates.locked if k[0] in ("warp", "conn") and self.gates.is_locked(k, snap.badges)}
+        shut = self.shut_exits(snap.badges)
         routes = self.world.route(info.key, entry=entry, skip=unreached, closed=closed, shut=shut)
         if self.gym_goal is not None and self.gym_goal != info.key:
             self.gym_cost = int(routes[self.gym_goal][0]) if self.gym_goal in routes else None
@@ -1902,6 +2014,9 @@ class UniversalAgent:
                 score *= self.return_boost(key)  # a quest item is waiting to be delivered there
             if detour_dest:
                 score *= DETOUR_BOOST  # the story gate: independent of the story_return belief
+            elif (self.fresh is not None and self.fresh[0] == info.key and self.tick < self.fresh[1]
+                  and not heal_mode and not probe):
+                score *= FRESH_DAMP  # first look at a new map (Slowpoke Well): its own NPCs / doors first
             if self.plan is not None and key == self.plan["dest"]:
                 score *= PLAN_BONUS  # keep going where we were already heading
             if (back_via is not None and via == back_via and (self.plan is None or key != self.plan["dest"])
@@ -1938,6 +2053,7 @@ class UniversalAgent:
                 continue
             goals = self.hop_goals(info, via)
             if any(c in dist for c in goals):
+                self.npc_shut.pop(door, None)
                 if not self.visit_links.get(via):
                     self.world.note_link(info.key, entry, via, True)
                     self.visit_links[via] = True
@@ -1947,12 +2063,20 @@ class UniversalAgent:
                 self.visit_links[via] = False
                 if self.fog_only_block(info, snap, goals):
                     continue  # remembered (maybe stale) NPCs close the way, not a wall: learn nothing
+                if self.npc_walled(info, snap, goals):
+                    self.npc_shut[door] = self.tick  # a standing NPC, not a wall: shut for now, from every map
                 self.world.note_link(info.key, entry, via, False)  # once per visit: NPCs move away
                 if self.world.link_blocked(info.key, entry, via):
                     self.log(f"{self.ad.map_name(info.key)}: salida {kind} {data} inalcanzable desde esta entrada")
             self.unreached_exits.append(goals)
             self.unreached_keys[door] = goals
         return out, closed
+
+    def npc_walled(self, info: MapInfo, snap: Snapshot, goals: dict[Cell, Direction | None]) -> bool:
+        """True when ``goals`` are reachable once the standing NPCs are ignored (a person in the doorway)."""
+        cell = (snap.x, snap.y)
+        dist, _ = bfs(info, cell, self.world.blocked_cells(info.key) - {cell}, set(goals))
+        return any(c in dist for c in goals)
 
     def fog_only_block(self, info: MapInfo, snap: Snapshot, goals: dict[Cell, Direction | None]) -> bool:
         """True when ``goals`` are reachable once the remembered-but-unlisted (fogged) NPCs are ignored.
