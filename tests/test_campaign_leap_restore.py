@@ -82,7 +82,8 @@ def test_defeat_escalation_is_capped_by_the_boss_roster(planner: HTNCampaignPlan
         policy.record_defeat("CERULEAN_RIVAL", 27, prepared=True)
     party = [_lead(50) | {"level": 23}]
     metadata = lambda move: (0, 40)  # noqa: E731
-    assert policy.assess("CERULEAN_RIVAL", 20, party, [], metadata).target_level == 30
+    # Unknown roster: the cap falls back to the recommended level (20) plus the margin.
+    assert policy.assess("CERULEAN_RIVAL", 20, party, [], metadata).target_level == 20 + RETRY_LEVEL_MARGIN
     capped = policy.assess("CERULEAN_RIVAL", 20, party, [], metadata, roster_level=18)
     assert capped.target_level == 18 + RETRY_LEVEL_MARGIN
     # A lone L23 lead after a defeat is not ready: the later "lone strong lead" rule asks for a second trained member.

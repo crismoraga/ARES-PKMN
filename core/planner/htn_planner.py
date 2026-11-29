@@ -288,6 +288,9 @@ class HTNCampaignPlanner:
         self.counter_targets: dict[str, list[int]] = {}
         # Highest level observed in each objective's roster (orchestrator fills it).
         self.boss_levels: dict[str, int] = {}
+        # Training maps found unusable (live grass unreachable, or a map-to-map
+        # ping-pong): map -> frame until which they are not proposed again.
+        self.training_bans: dict[MapKey, int] = {}
         self._last_completed: frozenset[str] = frozenset()
         self._mart_targets: list[dict[str, Any]] | None = None
         self._validate_dag()
@@ -395,6 +398,29 @@ class HTNCampaignPlanner:
         except (AttributeError, KeyError, ValueError, RuntimeError, OSError):
             return 0
 
+    TRAINING_BAN_FRAMES = 30000
+
+    def ban_training_maps(self, keys: Sequence[MapKey], frame: int, frames: int | None = None) -> list[MapKey]:
+        """Stop proposing these grass maps for training for ``frames`` (returns the ones that were candidates)."""
+        banned: list[MapKey] = []
+        if self.catalog is None:
+            return banned
+        for key in keys:
+            raw = self.catalog.maps.get(key)
+            if raw is not None and str(raw["id"]) in self.catalog.land_encounters:
+                self.training_bans[key] = frame + (self.TRAINING_BAN_FRAMES if frames is None else frames)
+                banned.append(key)
+        return banned
+
+    def _training_banned(self, key: MapKey, frame: int) -> bool:
+        until = self.training_bans.get(key)
+        if until is None:
+            return False
+        if frame >= until:
+            del self.training_bans[key]
+            return False
+        return True
+
     def _training_directive(self, bridge: GBABridgeProtocol, task: CampaignMilestone,
                              completed: frozenset[str], party: list[dict[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {"mode": "OPTIMAL_TRAINING_CURRICULUM", "target_level": task.required_avg_level,
@@ -404,9 +430,12 @@ class HTNCampaignPlanner:
             return result
         coords = bridge.get_player_coords_and_map()
         current = (coords["map_group"], coords["map_num"])
+        frame = int(getattr(bridge, "frame_count", 0))
         candidates: list[tuple[float, MapKey, tuple[int, int]]] = []
         for key, raw in self.catalog.maps.items():
             if raw["map_type"] not in ("MAP_TYPE_ROUTE", "MAP_TYPE_TOWN", "MAP_TYPE_CITY"):
+                continue
+            if key != current and self._training_banned(key, frame):
                 continue
             # Safari encounters cannot award battle XP. Grass attributes alone
             # also appear on decorative maps with no land encounter table.
@@ -430,7 +459,13 @@ class HTNCampaignPlanner:
                 grass.sort(key=lambda xy: abs(xy[0] - coords["x"]) + abs(xy[1] - coords["y"]))
                 point = next((xy for xy in grass if local.find_optimal_path((coords["x"], coords["y"], coords["z"]), xy) is not None), None)
                 if point is None:
+                    # The static topology of other maps cannot see what blocks the
+                    # live grid here (a Cut tree, a boulder): remember it, or the
+                    # next map's static route sends us straight back (Route 16 <->
+                    # Celadon every 17 frames).
+                    self.training_bans[key] = frame + self.TRAINING_BAN_FRAMES
                     continue
+                self.training_bans.pop(key, None)
                 candidates.append((self._xp_penalty(key, party), key, point))
                 continue
             route = self.graph.find_route(current, key, completed, (coords["x"], coords["y"]), bridge)

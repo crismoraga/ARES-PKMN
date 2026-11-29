@@ -85,6 +85,10 @@ _SELF_KO_EFFECT = 7
 _DURABLE_CHECKPOINTS = frozenset({"milestone", "worker_start", "complete"})
 _ROUTE_COMMITMENT_FRAMES = 1800
 _TABU_FRAMES = 2400
+# Map-to-map ping-pong: this many consecutive transitions between the same two maps
+# inside the window are a loop, never progress (a healing or door trip is one round trip).
+_PING_PONG_CHANGES = 6
+_PING_PONG_FRAMES = 1800
 # gBattleTypeFlags bits of scripted wild encounters (pokefirered/pokeemerald constants/battle.h):
 # KYOGRE_GROUDON, LEGENDARY, REGI, GHOST (FR; EM two-opponents is trainer-only), WILD_SCRIPTED and
 # LEGENDARY_FRLG (FR; EM frontier bits never occur in wild battles).
@@ -315,6 +319,7 @@ class AresAutonomousOrchestrator:
         self._puzzle = FeedbackPuzzleExecutor(bridge, self.planner) if self.native else None
         self._puzzle_engaged: tuple[tuple[int, int], str] | None = None
         self._recent_tiles: deque[tuple[int, int, int, int]] = deque(maxlen=16)
+        self._map_changes: deque[tuple[int, tuple[int, int], tuple[int, int]]] = deque(maxlen=_PING_PONG_CHANGES)
         self._throttle: dict[tuple[str, str], tuple[int, int]] = {}
         self._pending_map: tuple[tuple[int, int], int] | None = None
         self._party_snapshot: dict[int, tuple[int, int, tuple[int, ...]]] = {}
@@ -1547,6 +1552,36 @@ class AresAutonomousOrchestrator:
                        goal=commitment.destination_map)
         elif self.native:
             self._start_detour("oscillation without a committed exit")
+
+    def _note_map_change(self, source: tuple[int, int], destination: tuple[int, int]) -> None:
+        """Detect a ping-pong across a map connection.
+
+        ``_note_arrival`` only sees steps inside one map ("arrived"); a step that
+        crosses a connection ends as "map_changed" and was never counted, and
+        training directives were exempt, so two maps proposing each other as the
+        next stop looped forever.
+        """
+        frame = self.bridge.frame_count
+        self._map_changes.append((frame, source, destination))
+        rows = list(self._map_changes)
+        if len(rows) < _PING_PONG_CHANGES or frame - rows[0][0] > _PING_PONG_FRAMES:
+            return
+        if any(rows[index][1] != rows[index - 1][2] for index in range(1, len(rows))):
+            return
+        maps = {rows[0][1], rows[0][2]}
+        if len(maps) != 2 or any({row[1], row[2]} != maps for row in rows):
+            return
+        self._map_changes.clear()
+        training = self._last_directive.get("mode") == "OPTIMAL_TRAINING_CURRICULUM"
+        banned = self.planner.ban_training_maps(sorted(maps), frame) if training else []
+        self._record_throttled("oscillation_detected", f"ping_pong:{sorted(maps)}", 1200, scope="map_ping_pong",
+                               maps=[list(key) for key in sorted(maps)], banned_training=[list(key) for key in banned],
+                               directive=self._compact_directive(self._last_directive))
+        commitment = self._route_commitment
+        if commitment is not None:
+            self._route_commitment = None
+            self._tabu(commitment.edge, "map ping-pong while following a committed exit", goal=commitment.destination_map)
+        self._directive_signature = ()
 
     def _directive_goal(self) -> tuple[int, int] | None:
         commitment = self._route_commitment
@@ -3202,7 +3237,9 @@ class AresAutonomousOrchestrator:
         self._pending_map = None
         self.metrics.map_transitions += 1
         self._record("map_transition", source=list(self._last_position[:2]), destination=list(position[:2]))
+        previous_map = (self._last_position[0], self._last_position[1])
         self._last_position = position
+        self._note_map_change(previous_map, (position[0], position[1]))
 
     def step_vblank_cycle(self) -> None:
         """Own one VBlank; retry transient decryption without accepting bad data.
@@ -3647,6 +3684,7 @@ class AresAutonomousOrchestrator:
         self._party_snapshot = {}
         self._pending_map = None
         self._recent_tiles.clear()
+        self._map_changes.clear()
         self._directive_signature = ()
         self._last_checkpoint_time = time.monotonic()
         self._record("checkpoint_restored", path=str(directory))

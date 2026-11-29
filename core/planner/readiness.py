@@ -180,9 +180,15 @@ class CampaignPreparationPolicy:
                roster_level: int = 0) -> BattleReadiness:
         """``roster_level``: highest level seen in the objective's own roster (0 = unknown).
 
-        Defeat escalation is capped at ``roster_level + RETRY_LEVEL_MARGIN``: past
+        Defeat escalation is capped at ``boss_level + RETRY_LEVEL_MARGIN``: past
         that, more levels are not what is missing (17 losses to a L18 rival once
-        asked for L30 and stranded the campaign grinding L6 wilds).
+        asked for L30 and stranded the campaign grinding L6 wilds). ``boss_level``
+        is the observed roster ceiling or, while the roster is unknown (the fight
+        that beat us was a trainer met on the way, e.g. the Silph Co. rival, or no
+        loss was observed in the objective's own map), the objective's recommended
+        level. Without that fallback a prepared loss at lead level L asked for
+        L+2 and every further loss for L+3 more, a target a lone lead can never
+        reach by grinding wild Pokemon far below it.
         """
         if recommended <= 0:
             return BattleReadiness(True, 0, "Story interaction; no level grinding", 0, False)
@@ -202,15 +208,14 @@ class CampaignPreparationPolicy:
                 offense = True
                 advantage |= move_type in required_types and int(pp) >= 3
         level = int(lead["level"])
-        retry = record.retry_level
-        if roster_level > 0:
-            retry = min(retry, roster_level + RETRY_LEVEL_MARGIN)
+        boss_level = roster_level if roster_level > 0 else recommended
+        retry = min(record.retry_level, boss_level + RETRY_LEVEL_MARGIN)
         target = max(5, math.ceil(recommended * (0.65 if advantage else 0.85)), retry)
         ready = offense and level >= target
         if not ready and exhausted and advantage and not record.retry_level:
             ready = level >= max(5, math.ceil(recommended * 0.5))
-        support_floor = roster_level - SUPPORT_LEVEL_GAP
-        if ready and record.retry_level and roster_level > 0:
+        support_floor = boss_level - SUPPORT_LEVEL_GAP
+        if ready and record.retry_level:
             # A defeat at an adequate lead level means one Pokemon was not enough
             # (Norman beat a lone L36 Marshtomp four times): a second member must
             # be able to finish what the lead cannot. Switch-in training levels it.
@@ -228,7 +233,7 @@ class CampaignPreparationPolicy:
                       "Usable offense and sufficient preparation; attempt story objective")
             if exhausted:
                 reason += "; training slice exhausted"
-        elif record.retry_level and roster_level > 0 and level >= target:
+        elif record.retry_level and level >= target:
             reason = f"Observed defeat with a lone strong lead: train a second Pokemon to L{support_floor}"
         else:
             reason = ("Observed trainer defeat requires targeted preparation" if record.retry_level else
