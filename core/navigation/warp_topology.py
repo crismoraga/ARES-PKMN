@@ -12,7 +12,10 @@ from typing import Any, Literal, cast
 
 from core.bridge.ffi_mgba import GBABridgeProtocol
 from core.navigation.obstacles import FlagReader, FlagSnapshot, ObstacleModel, obstacle_model, template_objects
-from core.navigation.script_gates import gate_state, gates_by_map, load_elevators, map_overlay
+from core.navigation.script_gates import (
+    CARD_DOOR_COST, CardDoor, card_doors_by_map, gate_state, gates_by_map, load_elevators, map_overlay,
+    unlockable_card_doors,
+)
 from core.navigation.source_data import MapKey, SourceMapCatalog, load_map_catalog
 from core.navigation.constrained_astar import GbaConstrainedAStar, Matrix
 
@@ -59,6 +62,9 @@ class HierarchicalWarpGraph:
         # What-if searches treat flagged story actors as passable to find which
         # event would clear them (``story_actors=False``); never for walking.
         self.story_actors = True
+        # What-if search only: closed card-key doors become walls that can be
+        # opened at a cost (the Card Key is in the bag). Never for walking.
+        self.unlockable_doors = False
         self.learned_gate_edges: dict[MapKey, frozenset[tuple[XY, XY]]] = {}
         self._source_walk_cache: dict[tuple[object, ...], dict[XY, float]] = {}
         self._obstacle_cache: dict[tuple[object, ...], ObstacleModel] = {}
@@ -413,6 +419,15 @@ class HierarchicalWarpGraph:
     def set_story_actors(self, enabled: bool) -> None:
         self.story_actors = enabled
 
+    def set_unlockable_doors(self, enabled: bool) -> None:
+        """Cache keys include the closed doors it opens, so toggling never invalidates them."""
+        self.unlockable_doors = enabled
+
+    def _unlockable(self, key: MapKey, flags: FlagReader | None) -> tuple[CardDoor, ...]:
+        if not self.unlockable_doors or self.catalog is None or not isinstance(flags, FlagSnapshot):
+            return ()
+        return unlockable_card_doors(self.catalog.game, key, flags)
+
     def _source_obstacles(self, key: MapKey, flags: FlagReader | None,
                           hm_usable: frozenset[str]) -> ObstacleModel:
         assert self.catalog is not None
@@ -441,12 +456,16 @@ class HierarchicalWarpGraph:
     def _walking_costs(self, key: MapKey, position: XY, allow_surf: bool,
                        bridge: GBABridgeProtocol | None = None, *,
                        flags: FlagReader | None = None,
-                       hm_usable: frozenset[str] = frozenset()) -> dict[XY, float] | None:
+                       hm_usable: frozenset[str] = frozenset(),
+                       capture: dict[str, Any] | None = None) -> dict[XY, float] | None:
         """Reachable tile costs; ``bridge`` selects live RAM matrices and actors.
 
         Source planning still includes object templates (trees, rocks, story
         NPCs), with persistent flags read through ``flags`` when available, so
         a later map can never look more open than it does on arrival.
+
+        ``capture`` receives the planner, its origin state and the unlockable
+        doors, and bypasses the caches (path recovery for door crossings).
         """
         if self.catalog is None or position == (-1, -1):
             return None
@@ -469,19 +488,38 @@ class HierarchicalWarpGraph:
                 for x, y, impassable in overlay:
                     if 0 <= y < collision.shape[0] and 0 <= x < collision.shape[1]:
                         collision[y, x] = impassable
+            doors = self._unlockable(key, flags)
+            if doors:
+                collision = collision.copy()
+                for door in doors:
+                    for x, y in door.tiles:
+                        if 0 <= y < collision.shape[0] and 0 <= x < collision.shape[1]:
+                            collision[y, x] = 0
             behavior = self.catalog.behavior_grid(key)
             if not 0 <= position[1] < elevation.shape[0] or not 0 <= position[0] < elevation.shape[1]:
                 return {}
             actor_z = int(elevation[position[1], position[0]])
             obstacles = self._source_obstacles(key, flags, hm_usable)
-            cache_key: tuple[object, ...] = (key, position, allow_surf, obstacles, overlay)
-            cached = self._source_walk_cache.get(cache_key)
+            cache_key: tuple[object, ...] = (key, position, allow_surf, obstacles, overlay, doors)
+            cached = self._source_walk_cache.get(cache_key) if capture is None else None
             if cached is not None:
                 return cached
             objects = []
             player_id = 0
         else:
             _, collision, elevation = bridge.extract_live_map_matrices()
+            doors = ()
+            if self.unlockable_doors and card_doors_by_map(game).get(key):
+                try:
+                    doors = self._unlockable(key, FlagSnapshot(bridge))
+                except (ValueError, RuntimeError):
+                    doors = ()
+            if doors:
+                collision = collision.copy()
+                for door in doors:
+                    for x, y in door.tiles:
+                        if 0 <= y < collision.shape[0] and 0 <= x < collision.shape[1]:
+                            collision[y, x] = 0
             behavior = bridge.extract_behavior_map()
             coords = bridge.get_player_coords_and_map()
             if not 0 <= position[1] < elevation.shape[0] or not 0 <= position[0] < elevation.shape[1]:
@@ -498,8 +536,8 @@ class HierarchicalWarpGraph:
                                        static_gates=self.static_gates, story_actors=self.story_actors)
             signature: tuple[object, ...] = (key, position, actor_z, allow_surf,
                 hash(collision.tobytes()), hash(elevation.tobytes()), hash(behavior.tobytes()),
-                tuple(bytes(actor) for actor in objects), player_id, obstacles)
-            cached = self._live_walk_cache.get(signature)
+                tuple(bytes(actor) for actor in objects), player_id, obstacles, doors)
+            cached = self._live_walk_cache.get(signature) if capture is None else None
             if cached is not None:
                 return cached
         planner = GbaConstrainedAStar(collision, elevation, behavior, game, allow_surf)
@@ -508,10 +546,16 @@ class HierarchicalWarpGraph:
             # a map connection is physically inaccessible. A what-if search for
             # removable story actors ignores live occupancy as well.
             planner.register_object_events(objects, player_id, penalty=0)
-        planner.add_static_obstacles(obstacles.blocked, obstacles.removable_costs)
+        removable = obstacles.removable_costs
+        for door in doors:
+            removable.update({tile: CARD_DOOR_COST for tile in door.tiles})
+        planner.add_static_obstacles(obstacles.blocked, removable)
         planner.blocked_edges.update(obstacles.gate_edges)
         planner.terminal_tiles = {edge.source_xy for edge in self.adjacency.get(key, []) if edge.kind == "warp"}
         result = planner.reachable_costs((*position, actor_z))
+        if capture is not None:
+            capture.update(planner=planner, origin=(*position, actor_z), doors=doors)
+            return result
         if bridge is None:
             if len(self._source_walk_cache) >= 512:
                 self._source_walk_cache.pop(next(iter(self._source_walk_cache)))
@@ -655,6 +699,52 @@ class HierarchicalWarpGraph:
                 if new < distances.get(neighbor, math.inf):
                     distances[neighbor], previous[neighbor] = new, (state, edge)
                     heapq.heappush(frontier, (new, neighbor))
+        return None
+
+    def first_closed_door(self, start: MapKey, goal: MapKey, route: list[WarpTransition], current_xy: XY,
+                          goal_tiles: Iterable[XY], completed: frozenset[str] = frozenset(),
+                          bridge: GBABridgeProtocol | None = None,
+                          hm_usable: frozenset[str] = frozenset()) -> tuple[CardDoor, XY] | None:
+        """The first closed card-key door a what-if ``route`` walks through, with the wall tile it crosses.
+
+        Only meaningful while ``unlockable_doors`` is on: each leg (entry tile to
+        its exit, finally to a goal tile of ``goal``) is walked again with the
+        planner that treats those doors as costly passable tiles.
+        """
+        if self.catalog is None or bridge is None:
+            return None
+        surf_badge = "GYM_5_NORMAN" if self.catalog.game == "emerald" else "GYM_5_KOGA"
+        allow_surf = ("HM_SURF" in completed and surf_badge in completed) or "surf" in hm_usable
+        try:
+            flags: FlagReader | None = FlagSnapshot(bridge)
+        except (ValueError, RuntimeError):
+            return None
+        legs: list[tuple[MapKey, XY, set[XY]]] = []
+        position = current_xy
+        for edge in route:
+            legs.append((edge.source, position, set(self._approach_tiles(edge))))
+            position = edge.destination_xy
+        targets = set(goal_tiles)
+        if targets:
+            legs.append((goal, position, targets))
+        for index, (key, entry, tiles) in enumerate(legs):
+            capture: dict[str, Any] = {}
+            walking = self._walking_costs(key, entry, allow_surf, bridge if (index == 0 or key == start) else None,
+                                          flags=flags, hm_usable=hm_usable, capture=capture)
+            doors: tuple[CardDoor, ...] = capture.get("doors", ())
+            if not walking or not doors:
+                continue
+            reachable = [tile for tile in tiles if math.isfinite(walking.get(tile, math.inf))]
+            if not reachable:
+                continue
+            best = min(reachable, key=lambda tile: (walking[tile], tile))
+            path = capture["planner"].find_optimal_path(capture["origin"], best)
+            if not path:
+                continue
+            by_tile = {tile: door for door in doors for tile in door.tiles}
+            for tile in path:
+                if tile in by_tile:
+                    return by_tile[tile], tile
         return None
 
     def next_transition(self, start: MapKey, goal: MapKey, current_xy: XY | None = None,

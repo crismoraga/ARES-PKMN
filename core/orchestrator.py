@@ -49,8 +49,8 @@ from core.navigation.obstacles import (
 from core.navigation.puzzle_execution import FeedbackPuzzleExecutor
 from core.navigation.pushback import LearnedBarrier, PushbackLearner
 from core.navigation.script_gates import (
-    RamGateWorld, completion_requirements, gate_at, gate_state, gates_by_map, load_floor_switches, unlocking_flags,
-    unmet_requirements,
+    RamGateWorld, card_doors_by_map, completion_requirements, gate_at, gate_state, gates_by_map, has_card_key,
+    load_floor_switches, unlocking_flags, unmet_requirements,
 )
 from core.navigation.trainer_sight import undefeated_sights
 from core.navigation.warp_topology import HierarchicalWarpGraph, WarpTransition
@@ -326,6 +326,10 @@ class AresAutonomousOrchestrator:
         self._world = ""
         self._gate_relaxed: str = ""
         self._pending_unlock: dict[str, Any] | None = None
+        # A closed card-key door found on a what-if route (``_door_what_if``); on
+        # the avatar's own map it replaces the directive until the door opens.
+        self._door_unlock: dict[str, Any] | None = None
+        self._door_override: tuple[tuple[int, int], dict[str, Any], int] | None = None
         self._provider_cache: dict[str, list[dict[str, Any]]] = {}
         self._no_route_memo: dict[tuple[object, ...], tuple[int, dict[str, Any] | None]] = {}
         # Talking to an objective's NPC that does not complete it: count, then
@@ -1646,23 +1650,31 @@ class AresAutonomousOrchestrator:
             self._pending_unlock = memo[1]
             self._route_commitment = None
             return None
-        route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles)
-        if route is None and any(not barrier.explained for barrier in self.pushback.barriers.values()):
+        self._door_unlock = None
+        route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles, doors=True)
+        if route is None and self._door_unlock is None and any(
+                not barrier.explained for barrier in self.pushback.barriers.values()):
             # An unexplained refusal may itself be the mistake that walls the
             # agent in: forget those before concluding that no way exists.
             forgotten = self.pushback.forget_unexplained()
             self.topology.set_learned_gate_edges(self.pushback.active_edges(self._world, frame))
             self._lessons_dirty = True
             self._record("barrier_forgotten", count=forgotten, reason="no route while unexplained refusals were active")
-            route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles)
-        if route is None and self._tabu_transitions:
+            route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles,
+                                     doors=True)
+        if route is None and self._door_unlock is None and self._tabu_transitions:
             # A temporary exit ban must never be the reason no route exists.
             for edge_id in list(self._tabu_transitions):
                 self.topology.unblock_transition(edge_id)
             self._tabu_transitions.clear()
             self._record_throttled("transition_tabu_lifted", leg, 1800, reason="no route while exits were banned")
-            route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles)
-        if route is None and self.native and self.topology.static_gates:
+            route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles,
+                                     doors=True)
+        if route is None and self._door_unlock is not None:
+            # The only way on is through a closed card-key door of this very map
+            # (the Card Key is in the bag): open it first.
+            self._pending_unlock = self._door_unlock
+        elif route is None and self.native and self.topology.static_gates:
             # Every way is closed. A guard that wants an item or a flag, or a
             # queue of story actors that some event dismisses, is a sub-goal:
             # find the event and do it first. Only gates (never standing NPCs)
@@ -1706,14 +1718,79 @@ class AresAutonomousOrchestrator:
                                    exit=list(best.source_xy), via=list(best.destination), exit_kind=best.kind)
         return best
 
+    def _card_key_in_bag(self) -> bool:
+        if not self.native or self.topology.catalog is None or not card_doors_by_map(self.game):
+            return False
+        try:
+            return has_card_key(FlagSnapshot(self.bridge))
+        except (ValueError, RuntimeError):
+            return False
+
+    def _card_door_open(self, directive: Mapping[str, Any]) -> bool:
+        """Whether the door an override targets has been opened (its flag is set)."""
+        try:
+            return FlagSnapshot(self.bridge).flag(str(directive.get("flag", ""))) is True
+        except (ValueError, RuntimeError):
+            return False
+
+    def _door_what_if(self, current_map: tuple[int, int], destination_map: tuple[int, int],
+                      coords: Mapping[str, int], completed: frozenset[str], hm_usable: frozenset[str],
+                      goal_tiles: frozenset[tuple[int, int]]) -> tuple[list[WarpTransition], dict[str, Any]] | None:
+        """Route to the goal tiles with closed card-key doors passable, plus the unlock of the first one it crosses.
+
+        Closed doors are walls for walking, so a goal in another section of a
+        map (Giovanni's corridor in Silph Co. 11F, entered only from the 7F
+        warp pad) has no ordinary route. With the Card Key in the bag the
+        search may cross a door at a cost; the directive interacts with that
+        door from an adjacent tile. The route can be empty (the door is on the
+        way to the goal tiles of the avatar's own section).
+        """
+        if not goal_tiles or not self._card_key_in_bag():
+            return None
+        position = (coords["x"], coords["y"])
+        self.topology.set_unlockable_doors(True)
+        try:
+            route = self.topology.find_route_to_tile(current_map, destination_map, goal_tiles, completed, position,
+                                                     self.bridge, hm_usable)
+            crossing = (None if route is None else
+                        self.topology.first_closed_door(current_map, destination_map, route, position, goal_tiles,
+                                                        completed, self.bridge, hm_usable))
+        finally:
+            self.topology.set_unlockable_doors(False)
+        if route is None or crossing is None:
+            return None
+        door, tile = crossing
+        return route, {"mode": "UNLOCK_GATE", "dest": (*door.key, tile), "action": "interact", "script": door.script,
+                       "npc_local_id": 0, "map_name": door.map_name,
+                       "milestone": self._last_directive.get("milestone", ""),
+                       "reason": f"{door.map_name} card-key door {door.flag} stands on the route",
+                       "requirement": door.flag, "flag": door.flag}
+
     def _plan_route(self, current_map: tuple[int, int], destination_map: tuple[int, int],
                     coords: Mapping[str, int], completed: frozenset[str], hm_usable: frozenset[str],
-                    goal_tiles: frozenset[tuple[int, int]]) -> list[WarpTransition] | None:
-        """Full route (first exit first); tile-aware when the goal tiles are known."""
+                    goal_tiles: frozenset[tuple[int, int]], doors: bool = False) -> list[WarpTransition] | None:
+        """Full route (first exit first); tile-aware when the goal tiles are known.
+
+        With ``doors`` a failed tile-aware search is not papered over by the
+        map-level route (it lands in a disconnected section of the goal map):
+        the card-key door search runs first. A door on the avatar's own map
+        leaves no route and sets ``_door_unlock``; a door further on returns the
+        route to it (and sets ``_door_unlock`` for when the avatar gets there).
+        """
         route: list[WarpTransition] | None = None
         if goal_tiles and self.native and self.topology.catalog is not None:
             route = self.topology.find_route_to_tile(current_map, destination_map, goal_tiles, completed,
                                                      (coords["x"], coords["y"]), self.bridge, hm_usable)
+            if route is None and doors:
+                what_if = self._door_what_if(current_map, destination_map, coords, completed, hm_usable, goal_tiles)
+                if what_if is not None:
+                    door_route, self._door_unlock = what_if
+                    if (int(self._door_unlock["dest"][0]), int(self._door_unlock["dest"][1])) == current_map:
+                        return None
+                    return door_route or None
+                self._record_throttled("route_fallback", f"{current_map}->{destination_map}", 1800,
+                                       source=list(current_map), destination=list(destination_map),
+                                       reason="no tile-aware route; falling back to the map-level route")
         if not route:
             route = self.topology.find_route(current_map, destination_map, completed, (coords["x"], coords["y"]),
                                              self.bridge, hm_usable=hm_usable) or route
@@ -2015,6 +2092,13 @@ class AresAutonomousOrchestrator:
             prerequisite = self._objective_requirement_directive(directive, completed)
             if prerequisite is not None:
                 directive = dict(prerequisite)
+        if self._door_override is not None:
+            door_map, door_directive, door_until = self._door_override
+            if ((current_coords["map_group"], current_coords["map_num"]) == door_map and
+                    self.bridge.frame_count < door_until and not self._card_door_open(door_directive)):
+                directive = dict(door_directive)
+            else:
+                self._door_override = None
         self._last_directive = directive
         if self.mart is not None:
             if directive.get("mode") == "SHOP" and self.mart.need is None:
@@ -2318,10 +2402,25 @@ class AresAutonomousOrchestrator:
             route = None
             reentry_memo = self._no_route_memo.get(reentry_key)
             if reentry_memo is None or reentry_memo[0] <= self.bridge.frame_count:
-                route = self.topology.find_route_to_tile(current_map, current_map, self._goal_tiles(directive, target),
+                reentry_goals = self._goal_tiles(directive, target)
+                route = self.topology.find_route_to_tile(current_map, current_map, reentry_goals,
                                                          completed, position, self.bridge, hm_usable)
                 if not route:
-                    self._no_route_memo[reentry_key] = (self.bridge.frame_count + 600, None)
+                    # The target's section may be walled by closed card-key
+                    # doors (Silph Co.): with the key, open the first one on
+                    # the way, here or after leaving through the exit toward it.
+                    what_if = self._door_what_if(current_map, current_map, coords, completed, hm_usable,
+                                                 reentry_goals)
+                    if what_if is not None:
+                        route, door_unlock = what_if
+                        self._record_throttled("card_door_unlock", f"{current_map}:{door_unlock['flag']}", 1800,
+                                               door=door_unlock["flag"], map=door_unlock["map_name"],
+                                               tile=list(door_unlock["dest"][2]), target=list(target), maps=len(route))
+                        if (int(door_unlock["dest"][0]), int(door_unlock["dest"][1])) == current_map or not route:
+                            self._door_override = (current_map, door_unlock, self.bridge.frame_count + 1800)
+                            return
+                    else:
+                        self._no_route_memo[reentry_key] = (self.bridge.frame_count + 600, None)
             if route:
                 self._reentry = (current_map, route[0], self.bridge.frame_count + 3600)
                 self._record_throttled("section_reentry", f"{current_map}:{target}", 1800, target=list(target),
@@ -3538,6 +3637,8 @@ class AresAutonomousOrchestrator:
         self._world = ""
         self._gate_relaxed = ""
         self._pending_unlock = None
+        self._door_unlock = None
+        self._door_override = None
         # Transient intent belongs to the abandoned timeline, never to the restored one.
         self._probe_keys = []
         self._route_commitment = None

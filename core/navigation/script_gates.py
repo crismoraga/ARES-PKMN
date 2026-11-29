@@ -732,6 +732,75 @@ def map_overlay(game: str, map_name: str, world: GateWorld | None) -> tuple[tupl
     return ()
 
 
+# ---------------------------------------------------------------------------
+# Card-key doors (Silph Co.)
+
+CARD_KEY_ITEM = "ITEM_CARD_KEY"
+CARD_DOOR_COST = 8.0  # per wall tile crossed: opening a door is a detour worth some steps
+_CARD_DOOR_SCRIPT = "EventScript_TryUnlockDoor"
+
+
+@dataclass(frozen=True)
+class CardDoor:
+    """A script-walled door that opens with an item: bg_event tiles that run the unlock script."""
+    key: MapKey
+    map_name: str
+    script: str
+    flag: str
+    tiles: tuple[XY, ...]
+
+
+@lru_cache(maxsize=2)
+def card_doors_by_map(game: str) -> dict[MapKey, tuple[CardDoor, ...]]:
+    """Doors whose interact script jumps to the shared Card Key unlock routine.
+
+    The door flag travels in ``VAR_0x8004``; the on-load script walls the door
+    tiles (see ``analyze_overlays``) until that flag is set. Games without such
+    scripts (Emerald) yield nothing.
+    """
+    program = _program(game)
+    if program is None:
+        return {}
+    flags: dict[str, str] = {}
+    for label, block in program.blocks.items():
+        if any(command == "goto" and arguments[:1] == (_CARD_DOOR_SCRIPT,) for command, arguments in block):
+            flag = next((arguments[1] for command, arguments in block
+                         if command == "setvar" and len(arguments) > 1 and arguments[0] == "VAR_0x8004"), "")
+            if flag.startswith("FLAG_"):
+                flags[label] = flag
+    if not flags:
+        return {}
+    catalog = load_map_catalog(game)
+    result: dict[MapKey, tuple[CardDoor, ...]] = {}
+    for key, raw in catalog.maps.items():
+        grouped: dict[str, list[XY]] = {}
+        for target in catalog.targets(str(raw["name"])):
+            script = str(target["script"])
+            if script in flags and target["action"] == "interact":
+                grouped.setdefault(script, []).append((int(target["x"]), int(target["y"])))
+        if grouped:
+            result[key] = tuple(CardDoor(key, str(raw["name"]), script, flags[script], tuple(sorted(set(tiles))))
+                                for script, tiles in sorted(grouped.items()))
+    return result
+
+
+def has_card_key(world: GateWorld | None) -> bool:
+    """Whether the bag holds the item every card-key door asks for."""
+    return world is not None and bool(world.item_count(CARD_KEY_ITEM))
+
+
+def closed_card_doors(game: str, key: MapKey, world: GateWorld | None) -> tuple[CardDoor, ...]:
+    """Card-key doors of a map whose open flag is not set (unobservable counts as closed)."""
+    if world is None:
+        return ()
+    return tuple(door for door in card_doors_by_map(game).get(key, ()) if world.flag(door.flag) is not True)
+
+
+def unlockable_card_doors(game: str, key: MapKey, world: GateWorld | None) -> tuple[CardDoor, ...]:
+    """Closed doors the player could open right now: the key is in the bag."""
+    return closed_card_doors(game, key, world) if has_card_key(world) else ()
+
+
 def analyze_floor_switches(game: str, root: Path | None = None) -> dict[str, list[list[int]]]:
     """Map name -> step triggers whose scripts redraw the room (Mauville's barriers)."""
     root = root or source_root(game)
