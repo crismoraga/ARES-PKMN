@@ -300,3 +300,18 @@ class CampaignPreparationPolicy:
             if (type(restores) is int and type(restores_defeats) is int and 0 <= restores <= 10_000 and
                     restores_defeats == record.defeats):
                 record.restores = max(record.restores, restores)
+
+
+def attribute_defeat(trainer_battle: bool, fought: int | None, objective_trainers: frozenset[int]) -> str:
+    """Whose fight a whiteout was: "objective", "other" (a different trainer) or "unknown".
+
+    ``fought`` is the trainer id the game loaded for the battle (gTrainerBattleOpponent_A)
+    and ``objective_trainers`` the ids the objective's own script can battle (decomp
+    ``trainerbattle`` commands). Being in the objective's map says nothing about who
+    beat the team: the Silph Co. 7F rival is not SILPH_GIOVANNI. "unknown" (wild
+    battle, id not read, or an objective that is not a trainer fight) keeps the
+    caller's legacy handling.
+    """
+    if not trainer_battle or not fought or not objective_trainers:
+        return "unknown"
+    return "objective" if fought in objective_trainers else "other"

@@ -1151,3 +1151,38 @@ def _main(argv: Iterable[str] | None = None) -> None:
 
 if __name__ == "__main__":
     _main()
+
+
+@lru_cache(maxsize=2)
+def _program_for(game: str) -> _Program:
+    return _parse_program(source_root(game))
+
+
+@lru_cache(maxsize=1024)
+def script_trainers(game: str, label: str, limit: int = 48) -> frozenset[str]:
+    """Every TRAINER_* a script can start a fight with (all branches, e.g. the three rival starters).
+
+    Labels are followed breadth first (goto/call/branch targets and fall-through)
+    up to ``limit`` blocks; a fight started by a script is attributed to the
+    trainer the game loads into gTrainerBattleOpponent_A, so the objective's
+    trainer is whatever its own script battles.
+    """
+    program = _program_for(game)
+    pending: list[str] = [label]
+    seen: set[str] = set()
+    found: set[str] = set()
+    while pending and len(seen) < limit:
+        current = pending.pop(0)
+        if current in seen or current not in program.blocks:
+            continue
+        seen.add(current)
+        for command, arguments in program.blocks[current]:
+            name = command.lower()
+            if name.startswith("trainerbattle") and arguments:
+                trainer = arguments[1] if name == "trainerbattle" and len(arguments) > 1 else arguments[0]
+                if trainer.startswith("TRAINER_"):
+                    found.add(trainer)
+            pending.extend(argument for argument in arguments if argument in program.blocks)
+        if current in program.fallthrough and not any(c.lower() in ("goto", "end", "return") for c, _ in program.blocks[current]):
+            pending.append(program.fallthrough[current])
+    return frozenset(found)

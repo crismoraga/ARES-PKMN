@@ -50,14 +50,15 @@ from core.navigation.puzzle_execution import FeedbackPuzzleExecutor
 from core.navigation.pushback import LearnedBarrier, PushbackLearner
 from core.navigation.script_gates import (
     RamGateWorld, card_doors_by_map, completion_requirements, gate_at, gate_state, gates_by_map, has_card_key,
-    load_floor_switches, unlocking_flags, unmet_requirements,
+    load_floor_switches, script_trainers, unlocking_flags, unmet_requirements,
 )
+from core.navigation.source_data import load_map_catalog
 from core.navigation.trainer_sight import undefeated_sights
 from core.navigation.warp_topology import HierarchicalWarpGraph, WarpTransition
 from core.observations import OpponentKnowledge, encode_battle, encode_world_state, player_party_in_battle_order
 from core.planner.gflownet_team import TeamCandidate, TeamSynthesisGFlowNet
 from core.planner.htn_planner import HTNCampaignPlanner
-from core.planner.readiness import ENGAGE_HP_FRACTION, ENGAGE_PP_FRACTION, best_attack_pp
+from core.planner.readiness import ENGAGE_HP_FRACTION, ENGAGE_PP_FRACTION, attribute_defeat, best_attack_pp
 from core.planner.team_training import desired_lead, switch_in_target
 from core.progress_watchdog import (
     CampaignStalled, ProgressContext, ProgressObservation, ProgressWatchdog, RecoveryRequest,
@@ -363,6 +364,7 @@ class AresAutonomousOrchestrator:
         self._battle_roster: dict[int, int] = {}
         self._battle_move_types: dict[int, set[int]] = {}
         self._last_trainer_roster: tuple[dict[int, int], dict[int, set[int]]] = ({}, {})
+        self._objective_trainer_ids: dict[str, frozenset[int]] = {}
         self._own_personalities: frozenset[int] = frozenset()
         self._own_hp_seen: dict[int, int] = {}
         self._enemy_hit_key: tuple[int, int, int] | None = None
@@ -2733,6 +2735,9 @@ class AresAutonomousOrchestrator:
             return snapshot
         coords = self.bridge.get_player_coords_and_map()
         snapshot["map"] = [coords["map_group"], coords["map_num"]]
+        symbol = self._symbols.get("gTrainerBattleOpponent_A")
+        if trainer and symbol is not None:
+            snapshot["trainer_id"] = self.bridge.read_u16(symbol.address)
         try:
             party = self.bridge.get_decrypted_player_party()
             self._own_personalities = frozenset(int(mon.get("pid", -1)) for mon in party)
@@ -2767,8 +2772,42 @@ class AresAutonomousOrchestrator:
                      threats=self.opponents.threats(objective), catch_targets=targets[:12],
                      roster={str(species): level for species, level in self.opponents.rosters.get(objective, {}).items()})
 
+    def _trainer_ids(self, task: Any) -> frozenset[int]:
+        """Trainer ids the task's own script battles (decomp ``trainerbattle``), empty if none/unknown."""
+        cached = self._objective_trainer_ids.get(task.milestone_id)
+        if cached is None:
+            names: set[str] = set()
+            if str(task.flag_name).startswith("TRAINER_FLAGS_START + "):
+                names.add(str(task.flag_name).split("+", 1)[1].strip())
+            constants: Mapping[str, int] = {}
+            try:
+                names |= script_trainers(self.game, str(task.script))
+                constants = load_map_catalog(self.game).constants
+            except (OSError, ValueError, KeyError):
+                pass
+            cached = frozenset(constants[name] for name in names if name in constants)
+            self._objective_trainer_ids[task.milestone_id] = cached
+        return cached
+
+    def _trainer_name(self, trainer_id: int) -> str:
+        try:
+            constants = load_map_catalog(self.game).constants
+        except (OSError, ValueError, KeyError):
+            return f"TRAINER_{trainer_id}"
+        skipped = ("TRAINER_PIC_", "TRAINER_CLASS_", "TRAINER_TYPE_", "TRAINER_BATTLE_", "TRAINER_FLAGS", "TRAINER_NONE")
+        return next((name for name, value in sorted(constants.items())
+                     if value == trainer_id and name.startswith("TRAINER_") and not name.startswith(skipped)),
+                    f"TRAINER_{trainer_id}")
+
     def _record_defeat(self) -> None:
-        """A whiteout is analysed: unprepared starts ask for a restore, prepared ones for levels."""
+        """A whiteout is analysed: unprepared starts ask for a restore, prepared ones for levels.
+
+        The defeat is booked on the trainer that actually won (gTrainerBattleOpponent_A
+        at battle start): the objective's own fight describes the objective, a
+        different trainer met on the way (the Silph Co. 7F rival while SILPH_GIOVANNI is
+        the objective) is booked on its own milestone or, failing that, on its TRAINER_*
+        name, and leaves the objective's retry level and roster untouched.
+        """
         objective = next((task.milestone_id for task in self.planner.campaign_dag
                           if task.milestone_id not in self.metrics.completed_milestones), "")
         try:
@@ -2779,20 +2818,32 @@ class AresAutonomousOrchestrator:
         if objective:
             task = next((task for task in self.planner.campaign_dag if task.milestone_id == objective), None)
             roster, move_types = self._last_trainer_roster
-            # Only the objective's own fight describes the objective: a wild
-            # whiteout or a trainer met on the way has a different roster.
-            own_fight = (task is not None and bool(self._battle_start.get("trainer")) and
+            fought = self._battle_start.get("trainer_id")
+            fought_id = int(fought) if isinstance(fought, int) else None
+            verdict = attribute_defeat(bool(self._battle_start.get("trainer")), fought_id,
+                                       self._trainer_ids(task) if task is not None else frozenset())
+            booked, owned = objective, True
+            if verdict == "other" and fought_id is not None:
+                owner = next((other for other in self.planner.campaign_dag
+                              if other is not task and fought_id in self._trainer_ids(other)), None)
+                booked, owned = (owner.milestone_id, True) if owner is not None else (self._trainer_name(fought_id), False)
+            elif verdict == "unknown":
+                # Only the objective's own fight describes the objective: a wild
+                # whiteout or a trainer met on the way has a different roster.
+                owned = (task is not None and bool(self._battle_start.get("trainer")) and
                          self._battle_start.get("map") == list(task.map_key))
-            for species, seen_level in (roster.items() if own_fight else ()):
-                self.opponents.observe(objective, species, seen_level)
+            for species, seen_level in (roster.items() if owned else ()):
+                self.opponents.observe(booked, species, seen_level)
                 for move_type in move_types.get(species, ()):
-                    self.opponents.observe(objective, species, seen_level, move_type)
-            self._update_counter_plan(objective)
+                    self.opponents.observe(booked, species, seen_level, move_type)
+            if owned:
+                self._update_counter_plan(booked)
             prepared = bool(self._battle_start.get("prepared", True))
-            self.planner.preparation.record_defeat(objective, level, prepared=prepared)
+            self.planner.preparation.record_defeat(booked, level, prepared=prepared)
             self._directive_signature = ()
             self._lessons_dirty = True
-            self._record("objective_defeat", objective=objective, lead_level=level, prepared=prepared,
+            self._record("objective_defeat", objective=booked, current_objective=objective, attribution=verdict,
+                         fought_trainer=fought_id, lead_level=level, prepared=prepared,
                          lead_hp=self._battle_start.get("lead_hp_fraction"),
                          attack_pp=self._battle_start.get("attack_pp_fraction"),
                          lesson=("restore HP/PP before the retry" if not prepared else
