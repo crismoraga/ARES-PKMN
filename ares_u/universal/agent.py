@@ -399,7 +399,7 @@ class UniversalAgent:
                     transition = ("warp", prev.map, cell)
             if transition is not None:
                 self.note_transition(transition, prev.map, snap.map)
-        self.entry = f"{transition[0]}:{prev.map[0]}.{prev.map[1]}" if transition is not None else None
+        self.entry = self.world.entry_id(transition[0], prev.map, transition[2]) if transition is not None else None
         if transition is not None:
             # The door worked: pushes spent on it (a mat entered sideways needs one extra push each
             # visit) must not pile up over 100 visits into a bogus "cannot use" that tabus the only exit.

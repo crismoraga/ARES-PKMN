@@ -187,6 +187,9 @@ class GBScreenParser:
                           rows=tuple(self.decode(tiles[r]) for r in range(SCREEN_H)))
 
 
+SETTLE_ALREADY_LOADED = 40  # frames to wait for a signature change before accepting a map that was loaded before the call
+
+
 class GameAdapter(ABC):
     """Emulator + perception of one game. Subclasses: ``Gen1Adapter``, ``Gen2Adapter``."""
 
@@ -273,16 +276,23 @@ class GameAdapter(ABC):
             self._settled_key, self._settled_sig = key, self.map_signature()
             return False
         self.set_keys(0)
-        before = self._settled_sig
+        stored = self._settled_sig
+        at_call = self.map_signature()
         last, stable, changed = b"", 0, False
-        for _ in range(max_frames):
+        for frame in range(max_frames):
             self.bridge.step_frame()
             sig = self.map_signature()
-            changed = changed or sig != before
+            # "Changed" is measured against the data in RAM when the id flipped, not against the signature
+            # stored when the previous map was settled: that one drifts (blocks rewritten by scripts, door
+            # animations) and made the wait end after 5 frames with the previous map's header, position and
+            # warps still in RAM (Route 4 <-> Pokemon Center, 1F <-> B1F kept the wrong size and exits).
+            changed = changed or sig != at_call
             stable = stable + 1 if sig == last else 0
             last = sig
             if changed and stable >= 4:
                 break
+            if frame >= SETTLE_ALREADY_LOADED and stable >= 4 and sig != stored:
+                break  # the data was already complete when we looked (the load ran during earlier frames)
         else:
             self.settle_timeouts += 1
         self.settle_waits += 1

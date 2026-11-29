@@ -53,6 +53,7 @@ class MapMemory:
     walkable: int = 0
     warps: dict[Cell, MapKey | None] = field(default_factory=dict)
     warps_used: dict[Cell, MapKey] = field(default_factory=dict)
+    warp_idx: dict[Cell, int] = field(default_factory=dict)    # warp cell -> index of the destination warp it lands on
     connections: dict[str, MapKey] = field(default_factory=dict)
     connections_used: dict[str, MapKey] = field(default_factory=dict)
     npcs: dict[int, tuple[int, int, int, bool]] = field(default_factory=dict)
@@ -227,13 +228,17 @@ class World:
 
     def observe(self, info: MapInfo, npcs: list[Npc], x: int, y: int) -> MapMemory:
         memory = self.mem(info.key)
-        if memory.width == 0:
+        if memory.width != info.width or memory.height != info.height:
+            # Also when the size differs from what was stored: the first look at a map can still show the
+            # previous map's header (Mt. Moon 1F kept Route 4's 90x18 and its exits, at y=35, were then
+            # never recognised as warps: the way out of the cave was never learned).
             memory.name, memory.width, memory.height, memory.outdoor = info.name, info.width, info.height, info.outdoor
             memory.walkable = int(((info.grid == 1) | (info.grid == GRASS)).sum())
             memory.grass = {(int(cx), int(cy)) for cy, cx in zip(*(info.grid == GRASS).nonzero())}
         memory.visited.add((x, y))
         # Rebuilt every time: right after a warp the RAM may still hold the previous map's list.
         memory.warps = {(w.x, w.y): memory.warps_used.get((w.x, w.y), w.dest_map) for w in info.warps}
+        memory.warp_idx = {(w.x, w.y): w.dest_index for w in info.warps}
         memory.connections = {c.direction: c.dest_map for c in info.connections}
         memory.signs.update(info.signs)
         before = {index: (v[0], v[1]) for index, v in memory.npcs.items()}
@@ -333,6 +338,19 @@ class World:
             out.append((dest, ("conn", direction)))
         return out
 
+    def entry_id(self, kind: str, src: MapKey, data: Any) -> str:
+        """How a map was entered. A warp is identified by the destination warp it lands on (two door
+        cells of one doorway share it, the ladders of one map do not): the ladders of Mt. Moon 1F/B2F lead
+        to different sections of B1F, and an entry per source MAP mixed the sections up and taught that
+        the exit to Route 4 east was never reachable."""
+        if kind == "warp" and isinstance(data, tuple) and len(data) == 2:
+            memory = self.maps.get(src)
+            index = (getattr(memory, "warp_idx", None) or {}).get(data) if memory is not None else None
+            if index is not None:
+                return f"warp:{src[0]}.{src[1]}#{index}"
+            return f"warp:{src[0]}.{src[1]}@{data[0]},{data[1]}"
+        return f"{kind}:{src[0]}.{src[1]}"
+
     def note_link(self, key: MapKey, entry: str | None, via: tuple[str, Any], reachable: bool) -> None:
         """Record whether exit ``via`` of ``key`` could be reached after entering through ``entry``."""
         if entry is None:
@@ -348,7 +366,11 @@ class World:
         counts = getattr(self, "links", {}).get((key, entry, via))
         # Never (or almost never) reachable from here: one lucky success among dozens of failures (an
         # attendant that stepped aside once) must not keep a Pokemon Center 2F door in the plan forever.
-        return counts is not None and counts[1] >= 3 and counts[1] > 5 * counts[0]
+        if counts is None:
+            return False
+        if counts[0] == 0 and counts[1] >= 2:
+            return True  # twice walled off and never reachable: the far section of a split map
+        return bool(counts[1] >= 3 and counts[1] > 5 * counts[0])
 
     def route(self, start: MapKey, hop_cost: float = 25.0, entry: str | None = None,
               skip: "set[tuple[str, Any]] | None" = None, closed: "set[tuple[str, Any]] | None" = None
@@ -374,7 +396,7 @@ class World:
                     continue
                 if key == start and ((skip and first is None and via in skip) or (closed and via in closed)):
                     continue
-                new_entry = f"{via[0]}:{key[0]}.{key[1]}"
+                new_entry = self.entry_id(via[0], key, via[1])
                 new_cost = cost + hop_cost
                 hop = first if first is not None else via
                 if new_cost < best.get((dest, new_entry), float("inf")):
