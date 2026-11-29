@@ -45,12 +45,28 @@ def make_adapter(key: str) -> GameAdapter:
     raise SystemExit(f"no universal adapter for generation {spec.generation} ({key})")
 
 
+SNAPSHOT_PATH = UNIVERSAL / "kb_rojo_snapshot.json"
+
+
+def resolve_kb_path(args: argparse.Namespace) -> Path:
+    """``--kb live`` = the shared knowledge.json; ``--kb PATH`` = that file; otherwise transfer runs (any game but
+    Rojo, or --sequence > 1) load the frozen Rojo snapshot and the first game keeps using the live KB."""
+    if args.kb == "live":
+        return Path(DEFAULT_PATH)
+    if args.kb:
+        return Path(args.kb)
+    transfer = args.game != "rojo" or args.sequence > 1
+    return SNAPSHOT_PATH if transfer and SNAPSHOT_PATH.exists() else Path(DEFAULT_PATH)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     run_id = args.run_id or f"universal-{args.game}"
     run_dir = UNIVERSAL / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    kb_path = Path(args.kb) if args.kb else DEFAULT_PATH
+    kb_path = resolve_kb_path(args)
     kb = KnowledgeBase.empty(kb_path) if args.kb_empty else KnowledgeBase.load(kb_path)
+    if kb_path == SNAPSHOT_PATH:
+        kb.path = run_dir / "kb.json"  # the frozen snapshot is read-only: this run keeps its own copy
     adapter = make_adapter(args.game)
     start = Path(args.start) if args.start else DEFAULT_STARTS.get(args.game)
     if args.resume and (run_dir / "latest.state").exists():
@@ -70,7 +86,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     log(f"=== run {run_id} game={args.game} start={start} kb={kb_path} empty={args.kb_empty} "
         f"sequence={args.sequence} t={time.strftime('%Y-%m-%d %H:%M:%S')}")
     agent = UniversalAgent(adapter, kb, run_id=run_id, run_dir=run_dir, sequence=args.sequence,
-                           publish=not args.no_publish, seed=args.seed, use_brain=not args.no_brain, log=log)
+                           publish=not args.no_publish, seed=args.seed, use_brain=not args.no_brain, log=log, kb_save=args.kb_save)
     memory = start.with_suffix(".mem")
     if memory.exists() and not args.fresh_memory:
         agent.load_memory(memory)  # resume as the same agent: map graph, heal spots, pending quests
@@ -133,7 +149,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--resume", action="store_true", help="continue from runs/<run-id>/latest.state")
     run.add_argument("--frames", type=int, default=1_000_000)
     run.add_argument("--seconds", type=float, default=1e12)
-    run.add_argument("--kb", help=f"knowledge base path (default {DEFAULT_PATH})")
+    run.add_argument("--kb", help=f"knowledge base path, or 'live' for {DEFAULT_PATH}; default: the live KB for Rojo, "
+                                  f"the frozen {SNAPSHOT_PATH.name} for transfer runs (other games / --sequence > 1)")
+    run.add_argument("--kb-save", choices=("milestone", "always", "never"), default="milestone",
+                     help="when this run merges its knowledge into its KB file (default: only at milestones)")
     run.add_argument("--kb-empty", action="store_true", help="start from an empty knowledge base")
     run.add_argument("--run-id")
     run.add_argument("--sequence", type=int, default=1, help="position of this game in the curriculum")

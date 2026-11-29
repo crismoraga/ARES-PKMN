@@ -54,6 +54,9 @@ FROZEN_WALKS = 8         # blocked walks from one cell (all four directions) = c
 HEAL_TALK_TICKS = 240    # a Gen 2 nurse needs ~90 ticks of dialog and jingle between 'yes' and the full team
 UNBLOCK_RETALKS = 4      # talks to an NPC that is the only blocker of an exit before waiting for it to move
 UNBLOCK_WAIT_FRAMES = 360  # then wait this long (scripted movement), talk once more and give up
+DETOUR_BOOST = 12.0      # score multiplier of the story-detour destination (independent of the story_return belief)
+DETOUR_VALUE = 3.0       # minimum pending value of that destination (it may have nothing 'new' left)
+DETOUR_TICKS = 6000      # a story detour is dropped after this many ticks
 UNBLOCK_TABU = 4000      # ticks a blocker that never moved is left alone
 LOW_PP_FRACTION = 0.15   # damaging-move PP left below which the team needs a Pokemon Center
 
@@ -84,8 +87,10 @@ def pp_restored(before: "tuple[MonInfo, ...] | list[MonInfo]", after: "tuple[Mon
 class UniversalAgent:
     def __init__(self, adapter: GameAdapter, kb: KnowledgeBase, *, run_id: str, run_dir: Path,
                  sequence: int = 1, publish: bool = True, seed: int = 0, use_brain: bool = True,
-                 log: Callable[[str], None] | None = None) -> None:
+                 log: Callable[[str], None] | None = None, kb_save: str = "milestone") -> None:
         self.ad = adapter
+        self.kb_save = kb_save  # "milestone" (merge into the shared KB only when a milestone is reached), "always", "never"
+        self.kb_saved_milestones = 0
         self.kb = kb
         self.run_id = run_id
         self.run_dir = run_dir
@@ -179,6 +184,7 @@ class UniversalAgent:
         self.target_ticks = 0
         self.unblock: dict[tuple[MapKey, int], dict[str, Any]] = {}   # (map, npc) -> talks/wait state
         self.unreached_exits: list[dict[Cell, Direction | None]] = []  # goals of wanted exits no path reaches
+        self.detour: dict[str, Any] | None = None  # story detour after a blocker give-up: {"dest", "since"}
 
     # ================================================================== infrastructure
     def log(self, text: str) -> None:
@@ -404,6 +410,7 @@ class UniversalAgent:
                 self.plan = {"dest": self.target.key[1], "since": self.tick}
         if self.plan is not None and (self.plan["dest"] == snap.map or self.tick - self.plan["since"] > PLAN_TICKS):
             self.plan = None
+        self.update_detour(snap)
         why = self.goal
         self.came_from = (prev.map, self.tick)
         self.target = None
@@ -530,6 +537,7 @@ class UniversalAgent:
                                          "wasted": self.wasted_actions()}
                 self.log(f"HITO: {name}")
                 self.save_state_file(f"m_{name}")
+                self.merge_kb()
                 self.timeline.append({"milestone": name, **self.milestones[name]})
 
     # ================================================================== story-return pattern
@@ -538,7 +546,6 @@ class UniversalAgent:
                             reverse=True)
         if not story_maps:
             return
-        stats = self.kb.skills.setdefault("story_return", {"tries": 0, "success": 0})
         self.return_mode = {"since": self.tick, "items": items, "map": snap.map,
                             "targets": [k for _, k in story_maps[:2]]}
         names = ", ".join(self.ad.map_name(k) for _, k in story_maps[:2])
@@ -551,11 +558,10 @@ class UniversalAgent:
             return
         if self.plan is not None and self.plan.get("locked"):
             self.plan = None
-        stats = self.kb.skills.setdefault("story_return", {"tries": 0, "success": 0})
-        stats["tries"] += 1
-        if success:
-            stats["success"] += 1
-        self.log(f"Patron 'volver' {'confirmado' if success else 'fallido'} ({stats['success']}/{stats['tries']})")
+        self.kb.observe_skill("story_return", success, phase=f"{self.ad.key}:{self.cur_badges}")
+        stats = self.kb.skills["story_return"]
+        self.log(f"Patron 'volver' {'confirmado' if success else 'fallido'} ({stats['success']}/{stats['tries']}, "
+                 f"creencia {self.return_belief():.2f})")
         self.unresolved_quest = None if success else list(self.return_mode["items"])
         self.return_mode = None
 
@@ -567,17 +573,15 @@ class UniversalAgent:
             return 1.0
         if key not in self.return_mode["targets"]:
             return 1.0
-        stats = self.kb.skills.get("story_return", {"tries": 0, "success": 0})
-        del stats
         return 1.0 + 8.0 * self.return_belief()
 
     def return_belief(self) -> float:
         """Beta(1,1)-smoothed success rate of the 'go back where the story was' pattern.
 
-        Optimistic on a cold start (0.5) so a first quest item is actually brought back; it drops
-        if returning keeps failing and rises (and transfers to the next game) when it works."""
-        stats = self.kb.skills.get("story_return", {"tries": 0, "success": 0})
-        return float(stats["success"] + 1.0) / float(stats["tries"] + 2.0)
+        Optimistic on a cold start (0.5) so a first quest item is actually brought back. Evidence is
+        windowed per game phase with capped failures and a floor once it has worked (see
+        :meth:`KnowledgeBase.skill_belief`), so one long stuck stretch cannot disable it."""
+        return self.kb.skill_belief("story_return")
 
     # ================================================================== text / menus / naming
     def text_tick(self, snap: Snapshot) -> None:
@@ -1167,12 +1171,14 @@ class UniversalAgent:
                     break
 
     # ================================================================== overworld
-    def need_heal(self, snap: Snapshot) -> bool:
+    def need_heal(self, snap: Snapshot, urgent_only: bool = False) -> bool:
         if not snap.party:
             return False
         lead = snap.party[0]
         if snap.party_hp_fraction < 0.4 or snap.able_count == 0 or (lead.hp_fraction < 0.25 and snap.able_count <= 1):
             return True
+        if urgent_only:
+            return False
         if attack_pp_fraction(snap.party) < LOW_PP_FRACTION:
             return True  # nothing left to attack with: the Pokemon Center also restores PP
         # Before a gym: arrive healed (only when close, otherwise every scratch would send it back).
@@ -1180,6 +1186,12 @@ class UniversalAgent:
         return (self.gym_goal is not None and self.gym_cost is not None and self.gym_cost <= GYM_NEAR_COST
                 and snap.party_hp_fraction < GYM_HEAL_FRACTION and self.heal_cost is not None
                 and self.heal_cost <= GYM_NEAR_COST)
+
+    def heal_wanted(self, snap: Snapshot) -> bool:
+        """Heal modes ('curar', 'buscar quien cure') for the route/target scoring.
+
+        During a story detour only a really hurt team (not low PP, not 'arrive healed to a gym') outranks it."""
+        return self.need_heal(snap, urgent_only=self.detour_active())
 
     def wasted_actions(self) -> int:
         """Actions that changed nothing: refused walks, random steps, wrong answers, reloads."""
@@ -1389,22 +1401,46 @@ class UniversalAgent:
             self.story_detour(info)
 
     def story_detour(self, info: MapInfo) -> None:
-        """A scripted blocker that never moves is a story gate: go where the story has pending work.
+        """A scripted blocker that never moves is a story gate: go where the story last advanced.
 
-        (Route 30's column of kids only leaves once Elm's lab has been visited again.)"""
-        if self.plan is not None:
-            return
+        (Route 30's column of kids only leaves once Elm's lab has been visited again.) It sets its
+        own boost (:meth:`detour_boost`), so it does not depend on the story_return belief, and
+        heal modes only interrupt it when the team is really hurt."""
         best: tuple[float, MapKey] | None = None
         for key, memory in self.world.maps.items():
-            if key == info.key or memory.visits == 0 or memory.story <= 0:
-                continue
-            if self.map_pending_value(key, False, False) <= 0:
+            if key == info.key or memory.visits == 0 or memory.story <= 0 or self.is_tabu(("route", key)):
                 continue
             if best is None or memory.story > best[0]:
                 best = (memory.story, key)
         if best is not None:
+            self.detour = {"dest": best[1], "since": self.tick, "arrived": False}
             self.plan = {"dest": best[1], "since": self.tick, "locked": True}
             self.log(f"Salida bloqueada por una escena: se vuelve a {self.ad.map_name(best[1])} (historia)")
+
+    def detour_active(self) -> bool:
+        if self.detour is not None and self.tick - self.detour["since"] > DETOUR_TICKS:
+            self.log("Desvio de historia abandonado (tiempo)")
+            self.detour = None
+        return self.detour is not None
+
+    def detour_boost(self, key: MapKey) -> float:
+        if not self.detour_active() or self.detour is None or key != self.detour["dest"]:
+            return 1.0
+        return DETOUR_BOOST
+
+    def update_detour(self, snap: Snapshot) -> None:
+        """On arriving at the detour map its NPCs become talkable again; leaving it afterwards ends the detour."""
+        if not self.detour_active() or self.detour is None:
+            return
+        if snap.map == self.detour["dest"] and not self.detour["arrived"]:
+            self.detour["arrived"] = True
+            memory = self.world.mem(snap.map)
+            memory.talked.clear()
+            for key in [k for k in self.tabu if len(k) == 3 and k[0] in ("npc", "retalk", "item") and k[1] == snap.map]:
+                del self.tabu[key]
+            self.log(f"Desvio de historia: llegado a {self.ad.map_name(snap.map)}, se vuelve a hablar con todos")
+        elif self.detour["arrived"] and snap.map != self.detour["dest"]:
+            self.detour = None
 
     def describe_goal(self, target: Target, info: MapInfo) -> str:
         kind = target.kind
@@ -1434,12 +1470,14 @@ class UniversalAgent:
         kb = self.kb
         memory = self.world.mem(info.key)
         out: list[Target] = []
-        hurt = self.need_heal(snap)
+        hurt = self.heal_wanted(snap)
         heal_mode = hurt and bool(self.heal_spots)
         probe = hurt and not self.heal_spots  # no known healer: ask the ones behind a counter
         errand = self.return_mode is not None and info.key not in self.return_mode["targets"]
         train = self.training(snap) and not heal_mode and not probe
         boost = self.return_boost(info.key)
+        if not heal_mode and not probe:
+            boost *= self.detour_boost(info.key)  # the story gate's map: talk to everybody again
         in_gym = info.key == self.gym_goal and not heal_mode and not probe
         if probe:
             for npc in npcs:
@@ -1593,7 +1631,7 @@ class UniversalAgent:
         # Map data is loaded once settle_until has passed: note unreachable exits right away, or a
         # split map (Route 2) whose far exit is the plan gets left before anything is learned.
         settled = self.came_from is not None and self.tick >= self.settle_until
-        hurt = self.need_heal(snap)
+        hurt = self.heal_wanted(snap)
         heal_mode = hurt and bool(self.heal_spots)
         probe = hurt and not self.heal_spots and any(m.counter_npcs for m in self.world.maps.values())
         train = self.train_level > 0 and not probe
@@ -1619,6 +1657,10 @@ class UniversalAgent:
             if self.gates.is_locked((kind, info.key, data), snap.badges):
                 continue  # that door turned us away already: wait for the next badge
             value = self.map_pending_value(key, heal_mode, train, probe)
+            detour_dest = (self.detour is not None and key == self.detour["dest"] and not heal_mode and not probe
+                           and self.detour_active())
+            if detour_dest:
+                value = max(value, DETOUR_VALUE)
             if value <= 0:
                 continue
             if kind == "warp":
@@ -1646,6 +1688,8 @@ class UniversalAgent:
                 score *= self.frontier_factor(order.get(key), len(self.world.visited_maps))
             if self.return_mode is not None and key in self.return_mode["targets"]:
                 score *= self.return_boost(key)  # a quest item is waiting to be delivered there
+            if detour_dest:
+                score *= DETOUR_BOOST  # the story gate: independent of the story_return belief
             if self.plan is not None and key == self.plan["dest"]:
                 score *= PLAN_BONUS  # keep going where we were already heading
             if (back_via is not None and via == back_via and (self.plan is None or key != self.plan["dest"])
@@ -1865,7 +1909,7 @@ class UniversalAgent:
     # ================================================================== persistence / reporting
     MEMORY_FIELDS = ("world", "tick", "heal_spots", "milestones", "flags", "return_mode", "unresolved_quest",
                      "stats", "timeline", "progress", "progress_events", "train_level", "stuck_log",
-                     "stuck_events", "tabu", "fail_count", "gyms_cleared", "gym_locked", "gym_need", "gates")
+                     "stuck_events", "tabu", "fail_count", "gyms_cleared", "gym_locked", "gym_need", "gates", "detour")
 
     def save_state_file(self, name: str) -> None:
         """Savestate plus the agent's memory (map graph, heal spots, quests) so a run can resume as itself."""
@@ -1890,12 +1934,22 @@ class UniversalAgent:
         self.log(f"Memoria restaurada: {len(self.world.visited_maps)} mapas, {len(self.milestones)} hitos")
         return True
 
+    def merge_kb(self) -> None:
+        """Write this run's knowledge to its KB file, but only when a new milestone was reached (or always)."""
+        if self.kb_save == "never" or (self.kb_save == "milestone" and len(self.milestones) <= self.kb_saved_milestones):
+            return
+        self.kb_saved_milestones = len(self.milestones)
+        self.kb.games.setdefault(self.ad.key, {})
+        self.kb.games[self.ad.key].update({"milestones": sorted(self.milestones), "frames": self.ad.frame_count})
+        self.kb.save()
+
     def checkpoint(self) -> None:
         self.kb.games.setdefault(self.ad.key, {})
         self.kb.games[self.ad.key].update({"runs": self.kb.games[self.ad.key].get("runs_base", 0) + 1,
                                            "milestones": sorted(self.milestones), "frames": self.ad.frame_count,
                                            "maps": len(self.world.visited_maps), "sequence": self.sequence})
-        self.kb.save()
+        if self.kb_save == "always":
+            self.kb.save()
         self.save_state_file("latest")
         (self.run_dir / "report.json").write_text(json.dumps(self.report(), indent=1, ensure_ascii=False,
                                                              default=str), encoding="utf-8")

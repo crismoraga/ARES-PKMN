@@ -39,6 +39,14 @@ TARGET_PRIOR = {"new_map": 1.0, "npc": 1.0, "item": 1.0, "retalk": 0.3, "retalk_
                 "exit": 0.5, "coverage": 0.2}
 
 
+# Beta beliefs about skills (e.g. ``story_return``): evidence is kept per game phase and a single
+# phase can contribute only a few failures, so one long stuck run cannot erase what successes taught.
+SKILL_FLOOR = 0.2        # belief never drops below this once the skill worked at least once
+PHASE_FAIL_CAP = 3.0     # failures counted from one phase (game, badges); the rest of a streak is noise
+PHASE_DECAY = 0.8        # weight of the evidence of each older phase
+PHASE_WINDOW = 8         # phases remembered per skill
+
+
 def words(text: str) -> list[str]:
     """Upper-cased content words (>= 3 letters) of a dialog line; language-agnostic tokenizer."""
     return [w.upper() for w in WORD_RE.findall(text)]
@@ -200,6 +208,39 @@ class KnowledgeBase:
 
     def learn_target(self, kind: str, progress: float) -> None:
         self.targets.setdefault(kind, Running()).add(progress)
+
+    # ------------------------------------------------------------------ Beta beliefs with phase windows
+    def _skill_phases(self, name: str) -> dict[str, list[float]]:
+        """``{phase: [successes, failures]}`` (oldest first); legacy ``tries/success`` counters become one phase."""
+        stats = self.skills.get(name, {})
+        phases = stats.get("phases")
+        if phases is None:
+            tries, success = float(stats.get("tries", 0)), float(stats.get("success", 0))
+            phases = {"legacy": [success, max(0.0, tries - success)]} if tries else {}
+        return {str(k): [float(v[0]), float(v[1])] for k, v in phases.items()}
+
+    def skill_belief(self, name: str, floor: float = SKILL_FLOOR) -> float:
+        """Beta(1,1) success rate with per-phase failure cap, recency decay and a floor (if it ever worked)."""
+        phases = list(self._skill_phases(name).values())
+        good = bad = 0.0
+        for age, (succ, fail) in enumerate(reversed(phases)):
+            weight = PHASE_DECAY ** age
+            good += weight * succ
+            bad += weight * min(fail, PHASE_FAIL_CAP)
+        belief = (good + 1.0) / (good + bad + 2.0)
+        if float(self.skills.get(name, {}).get("success", sum(p[0] for p in phases))) > 0:
+            belief = max(belief, floor)
+        return belief
+
+    def observe_skill(self, name: str, success: bool, phase: str = "") -> None:
+        stats = self.skills.setdefault(name, {"tries": 0, "success": 0})
+        phases = self._skill_phases(name)
+        entry = phases.pop(phase, [0.0, 0.0])  # re-insert last: dict order = recency
+        entry[0 if success else 1] += 1.0
+        phases[phase] = entry
+        stats["phases"] = dict(list(phases.items())[-PHASE_WINDOW:])
+        stats["tries"] = int(stats.get("tries", 0)) + 1
+        stats["success"] = int(stats.get("success", 0)) + (1 if success else 0)
 
     # ------------------------------------------------------------------ healing / story
     def learn_heal(self, game: str, signature: dict[str, Any], dialog_lines: list[str], via: str) -> None:
