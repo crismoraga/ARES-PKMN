@@ -57,6 +57,8 @@ UNBLOCK_WAIT_FRAMES = 360  # then wait this long (scripted movement), talk once 
 DETOUR_BOOST = 12.0      # score multiplier of the story-detour destination (independent of the story_return belief)
 DETOUR_VALUE = 3.0       # minimum pending value of that destination (it may have nothing 'new' left)
 DETOUR_TICKS = 6000      # a story detour is dropped after this many ticks
+AMNESTY_KEEP = 1500      # tabus with more ticks left than this are lifted by an amnesty (stuck level 3, new badge)
+FAIL_TABU_DOUBLINGS = 3  # a failing exit is tabu 3000 * 2^n ticks, n capped here (24000 at most)
 UNBLOCK_TABU = 4000      # ticks a blocker that never moved is left alone
 LOW_PP_FRACTION = 0.15   # damaging-move PP left below which the team needs a Pokemon Center
 
@@ -304,6 +306,9 @@ class UniversalAgent:
             for gone in self.gates.unlock_expired(snap.badges):
                 self.log(f"Medalla nueva: se reabre la salida {gone[0]} de {self.ad.map_name(gone[1])}")
             self.gain("badge", snap.badges - prev.badges, snap, f"MEDALLA obtenida (total {snap.badges})")
+            self.amnesty(f"medalla {snap.badges}")
+            self.push_tries.clear()
+            self.bad_goals.clear()
             gym = snap.map if self.ad.is_gym(snap.map) else self.gym_goal
             if gym is not None:
                 self.gyms_cleared.add(gym)
@@ -1621,21 +1626,22 @@ class UniversalAgent:
     def remote_target(self, snap: Snapshot, info: MapInfo, dist: dict[Cell, int]
                       ) -> tuple[float, Target, Cell] | None:
         entry: str | None = getattr(self, "entry", None)
-        routes = self.world.route(info.key, entry=entry)
-        if self.gym_goal is not None and self.gym_goal != info.key:
-            self.gym_cost = int(routes[self.gym_goal][0]) if self.gym_goal in routes else None
-        spots = [routes[tuple(s["map"])][0] for s in self.heal_spots if tuple(s["map"]) in routes]
-        self.heal_cost = int(min(spots)) if spots else None
         if not hasattr(self, "visit_links"):
             self.visit_links = {}
         # Map data is loaded once settle_until has passed: note unreachable exits right away, or a
         # split map (Route 2) whose far exit is the plan gets left before anything is learned.
         settled = self.came_from is not None and self.tick >= self.settle_until
+        self.unreached_exits = []
+        unreached, closed = self.unusable_exits(snap, info, dist, entry, settled)
+        routes = self.world.route(info.key, entry=entry, skip=unreached, closed=closed)
+        if self.gym_goal is not None and self.gym_goal != info.key:
+            self.gym_cost = int(routes[self.gym_goal][0]) if self.gym_goal in routes else None
+        spots = [routes[tuple(s["map"])][0] for s in self.heal_spots if tuple(s["map"]) in routes]
+        self.heal_cost = int(min(spots)) if spots else None
         hurt = self.heal_wanted(snap)
         heal_mode = hurt and bool(self.heal_spots)
         probe = hurt and not self.heal_spots and any(m.counter_npcs for m in self.world.maps.values())
         train = self.train_level > 0 and not probe
-        self.unreached_exits = []
         best: tuple[float, Target, Cell] | None = None
         back_via = None  # first hop of the way back to the map we just came from
         if self.came_from is not None and self.came_from[0] in routes and self.tick - self.came_from[1] < BACKTRACK_TICKS:
@@ -1651,11 +1657,7 @@ class UniversalAgent:
         for key, (cost, via) in routes.items():
             if key == info.key or via is None or self.is_tabu(("route", key)):
                 continue
-            if self.is_tabu(("warp", info.key, via[1]) if via[0] == "warp" else ("conn", info.key, via[1])):
-                continue
             kind, data = via
-            if self.gates.is_locked((kind, info.key, data), snap.badges):
-                continue  # that door turned us away already: wait for the next badge
             value = self.map_pending_value(key, heal_mode, train, probe)
             detour_dest = (self.detour is not None and key == self.detour["dest"] and not heal_mode and not probe
                            and self.detour_active())
@@ -1663,25 +1665,10 @@ class UniversalAgent:
                 value = max(value, DETOUR_VALUE)
             if value <= 0:
                 continue
-            if kind == "warp":
-                goals: dict[Cell, Direction | None] = {data: None}
-            else:
-                goals = {c: data for c in self.world.crossing_goals(info, data)}
+            goals = self.hop_goals(info, via)
             reach = [(dist[c], c) for c in goals if c in dist]
-            hop = (kind, data)
-            if reach and not self.visit_links.get(hop):
-                self.world.note_link(info.key, entry, hop, True)
-                self.visit_links[hop] = True
-            elif not reach and hop not in self.visit_links and settled:
-                self.visit_links[hop] = False
-                if self.fog_only_block(info, snap, goals):
-                    continue  # remembered (maybe stale) NPCs close the way, not a wall: learn nothing
-                self.world.note_link(info.key, entry, hop, False)  # once per visit: NPCs move away
-                if self.world.link_blocked(info.key, entry, hop):
-                    self.log(f"{self.ad.map_name(info.key)}: salida {hop[0]} {hop[1]} inalcanzable desde esta entrada")
             if not reach:
-                self.unreached_exits.append(goals)
-                continue
+                continue  # the first hop was checked in unusable_exits: only a stale plan gets here
             d, goal = min(reach)
             score = 0.6 * value / (1.0 + (d + cost) / 30.0)  # finish the local frontier first
             if not heal_mode:
@@ -1702,6 +1689,44 @@ class UniversalAgent:
                                 via=("warp", info.key, data) if kind == "warp" else ("conn", info.key, data))
                 best = (score, target, goal)
         return best
+
+    def hop_goals(self, info: MapInfo, via: tuple[str, Any]) -> dict[Cell, Direction | None]:
+        """Cells that take ``via`` (a warp cell, or the edge cells of a map connection) with the key to press."""
+        kind, data = via
+        if kind == "warp":
+            return {data: None}
+        return {c: data for c in self.world.crossing_goals(info, data)}
+
+    def unusable_exits(self, snap: Snapshot, info: MapInfo, dist: dict[Cell, int], entry: str | None,
+                       settled: bool) -> tuple[set[tuple[str, Any]], set[tuple[str, Any]]]:
+        """Exits of this map the route planner must not use: (no path from here, tabu or locked by a guard).
+
+        Also where the link graph learns: an exit no path reaches from the way we came in (the far half of
+        a split map) is noted once per visit."""
+        out: set[tuple[str, Any]] = set()
+        closed: set[tuple[str, Any]] = set()
+        for _, via in self.world.edges(info.key):
+            kind, data = via
+            door = ("warp", info.key, data) if kind == "warp" else ("conn", info.key, data)
+            if self.is_tabu(door) or self.gates.is_locked((kind, info.key, data), snap.badges):
+                closed.add(via)
+                continue
+            goals = self.hop_goals(info, via)
+            if any(c in dist for c in goals):
+                if not self.visit_links.get(via):
+                    self.world.note_link(info.key, entry, via, True)
+                    self.visit_links[via] = True
+                continue
+            out.add(via)
+            if via not in self.visit_links and settled:
+                self.visit_links[via] = False
+                if self.fog_only_block(info, snap, goals):
+                    continue  # remembered (maybe stale) NPCs close the way, not a wall: learn nothing
+                self.world.note_link(info.key, entry, via, False)  # once per visit: NPCs move away
+                if self.world.link_blocked(info.key, entry, via):
+                    self.log(f"{self.ad.map_name(info.key)}: salida {kind} {data} inalcanzable desde esta entrada")
+            self.unreached_exits.append(goals)
+        return out, closed
 
     def fog_only_block(self, info: MapInfo, snap: Snapshot, goals: dict[Cell, Direction | None]) -> bool:
         """True when ``goals`` are reachable once the remembered-but-unlisted (fogged) NPCs are ignored.
@@ -1774,7 +1799,7 @@ class UniversalAgent:
                 dest = memory.warps.get(tkey[2])
                 if dest is not None:
                     self.gym_lock(dest, snap.badges)
-            self.set_tabu(tkey, 3000 * 2 ** min(fails - 1, 6))  # a dead end stays dead longer each time
+            self.set_tabu(tkey, 3000 * 2 ** min(fails - 1, FAIL_TABU_DOUBLINGS))  # a dead end stays dead longer
             self.set_tabu(target.key, 1500)
             self.push_tries.pop(tkey, None)
             self.target = None
@@ -1898,6 +1923,7 @@ class UniversalAgent:
             memory.blocked.clear()
         self.bad_goals.clear()
         self.push_tries.clear()
+        self.amnesty("atasco nivel 3")
         self.progress_tick = self.weak_tick = self.tick
         self.stuck_level = 0
         self.target = None
@@ -1905,6 +1931,26 @@ class UniversalAgent:
         self.prev = None
         self.gates.cancel()
         return True
+
+    def amnesty(self, why: str) -> int:
+        """Forget long tabus and exit failure counts: they were earned under other conditions.
+
+        A door that failed a few times (a dead door cell next to a working one, an NPC in the way, one badge
+        fewer) gets tabu for up to 24000 ticks; when every road out of a region is tabu like that the agent
+        wanders 'without reachable targets' for ever. New badge and stuck level 3 lift them. Guard locks
+        (:class:`GateTracker`) are untouched: they expire by themselves with the next badge."""
+        lifted = [k for k, until in self.tabu.items() if until - self.tick > AMNESTY_KEEP]
+        for key in lifted:
+            del self.tabu[key]
+        cleared = len(self.fail_count)
+        self.fail_count.clear()
+        self.walk_fail.clear()
+        for memory in self.world.maps.values():
+            memory.blocked.clear()
+        if lifted or cleared:
+            self.stats["amnesties"] = self.stats.get("amnesties", 0) + 1
+            self.log(f"Amnistia ({why}): {len(lifted)} tabus y {cleared} fallos de salida olvidados")
+        return len(lifted)
 
     # ================================================================== persistence / reporting
     MEMORY_FIELDS = ("world", "tick", "heal_spots", "milestones", "flags", "return_mode", "unresolved_quest",

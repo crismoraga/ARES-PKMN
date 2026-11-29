@@ -350,12 +350,17 @@ class World:
         # attendant that stepped aside once) must not keep a Pokemon Center 2F door in the plan forever.
         return counts is not None and counts[1] >= 3 and counts[1] > 5 * counts[0]
 
-    def route(self, start: MapKey, hop_cost: float = 25.0, entry: str | None = None
+    def route(self, start: MapKey, hop_cost: float = 25.0, entry: str | None = None,
+              skip: "set[tuple[str, Any]] | None" = None, closed: "set[tuple[str, Any]] | None" = None
               ) -> dict[MapKey, tuple[float, tuple[str, Any] | None]]:
         """Dijkstra over (map, entry): cost to reach every known map and the first transition to take.
 
         The state includes how a map was entered, so an exit never seen reachable from that entry
-        (a split map) is not used to plan through it."""
+        (a split map) is not used to plan through it. ``skip`` holds exits of ``start`` that no path
+        reaches from where the player stands and ``closed`` exits of ``start`` that are tabu or locked
+        by a guard (closed from any side, also when the route comes back to ``start`` later): routes go
+        through the other exits instead of being dropped with the one first hop Dijkstra happened to
+        prefer (the Viridian Forest gate has two north door cells and only one of them opens)."""
         out: dict[MapKey, tuple[float, tuple[str, Any] | None]] = {start: (0.0, None)}
         best: dict[tuple[MapKey, str | None], float] = {(start, entry): 0.0}
         heap: list[tuple[float, int, MapKey, str | None, tuple[str, Any] | None]] = [(0.0, 0, start, entry, None)]
@@ -366,6 +371,8 @@ class World:
                 continue
             for dest, via in self.edges(key):
                 if self.link_blocked(key, ent, via):
+                    continue
+                if key == start and ((skip and first is None and via in skip) or (closed and via in closed)):
                     continue
                 new_entry = f"{via[0]}:{key[0]}.{key[1]}"
                 new_cost = cost + hop_cost
