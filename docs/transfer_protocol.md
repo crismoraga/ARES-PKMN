@@ -53,3 +53,26 @@ La KB de Rojo aceleró la apertura (~20k fotogramas menos hasta el primer combat
 0 respuestas erróneas y 0 sondeos de menú frente a 1 y 4), sin efecto significativo en hitos
 profundos tras corrección. La transferencia de tipos no pudo medirse: la KB de origen no tenía
 evidencia no neutral. Ver `artifacts/universal/bench/nt1.md`.
+
+## Resultados pixel-only, tarea T1 (encendido → primeros pasos en el mundo)
+
+### x1: transferencia ingenua (agente 0.1) — negativa
+5 semillas × 8 juegos. KB "deja-uno-fuera" (fusión de las KB de los otros 7 juegos, a peso completo) contra
+KB vacía: más lento en 34 de 40 pares juego×semilla, razón mediana de fotogramas 1.63, Wilcoxon p<0.001;
+Esmeralda 5/5 → 1/5 éxitos y HeartGold 5/5 → 1/5. Ablación en Rojo (semilla 0, vacía = 7.850 fotogramas):
+solo tabla de botones 13.564, solo valores 8.068, ambos 33.262. Diagnóstico: miles de ensayos importados de
+otras consolas ahogan la evidencia del juego actual (p. ej. en Rojo Fuego pulsa B 319 veces en menús porque
+en otros juegos B "producía pantallas nuevas"; en la intro de Rojo Fuego B retrocede). Ver
+`artifacts/pixel/transfer/x1/report.md`.
+
+### Corrección (agente 0.3) y selección en desarrollo
+- La KB se indexa por familia de consola (gb/gba/nds), observable por la resolución de pantalla.
+- Lo importado entra como *prior acotado*: ≤6 pseudo-ensayos por (contexto, acción) si viene de la misma
+  familia, ≤2 si viene de otra; la evidencia del juego actual manda tras pocas pulsaciones.
+- El término de exploración cuenta solo ensayos del episodio: en un juego nuevo cada acción se prueba al
+  menos una vez; el prior solo ordena esas pruebas y descarta lo que ya sabe inútil.
+- Con KB vacía el comportamiento es idéntico al de 0.1 (Rojo semilla 0: 7.850 fotogramas en ambas).
+- Selección de la política en desarrollo, solo con juegos GB/GBA (Rojo, Cristal, Rojo Fuego, Esmeralda;
+  5 semillas; KB deja-uno-fuera): ingenua 1/20 más rápidos (razón 1,78); solo misma familia a peso completo
+  9/20 (1,00); acotada 13/20 (0,89); acotada solo misma familia 7/20 (1,00). Se elige "acotada".
+  Los juegos NDS no se usaron para elegir y funcionan como prueba no vista.
