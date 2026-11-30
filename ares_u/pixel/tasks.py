@@ -91,14 +91,14 @@ def _pos(snap: RefereeSnapshot) -> Pos:
 
 
 def run_t1(game: str, kb: KnowledgeBase, seed: int, max_frames: int, learn: bool = True,
-           nds_backend: str | None = None, kb_out: str | Path | None = None) -> dict[str, Any]:
+           nds_backend: str | None = None, kb_out: str | Path | None = None, transfer: str = "bounded") -> dict[str, Any]:
     """Run T1 from ``power_on``. Returns the result dict; ``result["kb"]`` is the (updated when ``learn``) KB
     object (drop it before JSON-dumping the result)."""
     t0 = time.time()
     kb_in_sha = kb.sha256()
     env = PixelEnv(game, nds_backend=nds_backend, seed=seed)
     try:
-        agent = PixelAgent(kb, env.console, seed, learn=learn)
+        agent = PixelAgent(kb, env.console, seed, learn=learn, transfer=transfer)
         view = AgentView(env)
         referee = referee_for(game)
         first: Pos | None = None
@@ -155,7 +155,7 @@ def run_t1(game: str, kb: KnowledgeBase, seed: int, max_frames: int, learn: bool
         manifest = manifest_from_env(env, AGENT_VERSION)
         fp, sp = first, success_pos
         result: dict[str, Any] = {
-            "game": game, "seed": seed, "platform": env.console, "learn": learn, "agent_version": AGENT_VERSION,
+            "game": game, "seed": seed, "platform": env.console, "learn": learn, "agent_version": AGENT_VERSION, "transfer": transfer,
             "success": success_at is not None, "frames_to_success": success_at, "frames_used": env.frame_count,
             "kb_in_sha": kb_in_sha, "kb_out_sha": agent.kb.sha256() if learn else kb_in_sha,
             "outcome_counts": agent.outcome_counts, "button_log_len": len(agent.records), "steps": agent.n_steps,

@@ -36,6 +36,7 @@ PLATFORM = {"rojo": "gb", "cristal": "gb", "firered": "gba", "emerald": "gba", "
 BUDGET = {"gb": 60_000, "gba": 60_000, "nds": 40_000}
 OUT = ROOT / "artifacts" / "pixel" / "transfer"
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
+TRANSFER = "bounded"  # how a run uses its input KB (ares_u.pixel.agent.TRANSFER_POLICIES); set by --transfer
 
 
 def run_dir(tag: str) -> Path:
@@ -55,7 +56,7 @@ def run_one(tag: str, cond: str, game: str, seed: int, kb_in: Path | None) -> di
     res_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [PY, str(ROOT / "scripts" / "pixel_t1.py"), "--game", game, "--seed", str(seed),
            "--kb-in", str(kb_in) if kb_in else "none", "--kb-out", str(kb_path),
-           "--max-frames", str(BUDGET[PLATFORM[game]]), "--json", str(res_path)]
+           "--max-frames", str(BUDGET[PLATFORM[game]]), "--json", str(res_path), "--transfer", TRANSFER]
     log = res_path.with_suffix(".log")
     with log.open("w", encoding="utf-8") as fh:
         subprocess.run(cmd, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT, check=False)
@@ -92,6 +93,8 @@ def chain(tag: str, seed: int, games: list[str]) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    global TRANSFER
+    TRANSFER = args.transfer
     games = list(args.games)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         if "empty" in args.conditions:
@@ -224,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--games", nargs="+", default=list(CURRICULUM))
     r.add_argument("--conditions", nargs="+", default=["empty", "loo", "chain"])
     r.add_argument("--workers", type=int, default=6)
+    r.add_argument("--transfer", default="bounded", help="naive|family|bounded|family_bounded")
     p = sub.add_parser("report")
     p.add_argument("--tag", required=True)
     p.add_argument("--games", nargs="+", default=list(CURRICULUM))

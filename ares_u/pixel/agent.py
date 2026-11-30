@@ -45,7 +45,7 @@ from scipy import ndimage
 from ares_u.pixel import vision as V
 from ares_u.pixel.kb import Counts, KnowledgeBase, Stat
 
-AGENT_VERSION = "pixel-agent-0.2"
+AGENT_VERSION = "pixel-agent-0.3"
 
 DIRS: tuple[str, ...] = ("UP", "DOWN", "LEFT", "RIGHT")
 DELTA: dict[str, tuple[int, int]] = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
@@ -87,6 +87,7 @@ TOUCH_EDGE = 40  # colour step between neighbouring pixels that outlines a butto
 TOUCH_BLOB_MIN = 0.003  # bounds of a button-sized region, as fractions of the touch screen area
 TOUCH_BLOB_MAX = 0.12
 MENU_RUN_EXIT = 14  # consecutive menu steps after which the learned "close" button is preferred
+UNTRIED = 1e6  # score floor of an action with imported knowledge but no trial in this episode
 PRIOR_N_SAME = 6.0  # max pseudo-trials an imported (context, action) brings when learned on the same console family
 PRIOR_N_CROSS = 2.0  # same, learned on another console family (or of unknown family)
 FAMILY_SEP = "|"  # KB context keys written by this agent are "<console family>|<context>"
@@ -98,16 +99,37 @@ def _family_key(platform: str, ctx: str) -> str:
 
 def _scaled_counts(cnt: Counts, cap: float) -> Counts:
     total = cnt.total
-    f = 1.0 if total <= cap or total <= 0 else cap / total
+    f = 1.0 if total <= cap or total <= 0 or math.isinf(cap) else cap / total
     return Counts({k: v * f for k, v in cnt.c.items()})
 
 
 def _scaled_stat(st: Stat, cap: float) -> Stat:
+    if math.isinf(cap):
+        return Stat(st.n, st.mean, st.m2)
     n = min(st.n, max(1, int(round(cap))))
     return Stat(n, st.mean, st.m2 * (n / st.n) if st.n else 0.0)
 
 
-def tempered_prior(kb: KnowledgeBase, platform: str) -> KnowledgeBase:
+@dataclass(frozen=True)
+class TransferPolicy:
+    """How imported knowledge enters an episode: the pseudo-trial cap per (context, action) for knowledge learned on
+    the same console family and on others (``math.inf`` = full weight, 0 = ignored), and whether the exploration
+    term counts only this episode's trials (so every action is still tried once in the new game)."""
+
+    prior_same: float = PRIOR_N_SAME
+    prior_cross: float = PRIOR_N_CROSS
+    live_explore: bool = True
+
+
+TRANSFER_POLICIES: dict[str, TransferPolicy] = {
+    "naive": TransferPolicy(math.inf, math.inf, False),  # everything at full weight (agent 0.1 behaviour)
+    "family": TransferPolicy(math.inf, 0.0, False),  # only same-console-family knowledge, full weight
+    "bounded": TransferPolicy(PRIOR_N_SAME, PRIOR_N_CROSS, True),
+    "family_bounded": TransferPolicy(PRIOR_N_SAME, 0.0, True),
+}
+
+
+def tempered_prior(kb: KnowledgeBase, platform: str, policy: TransferPolicy = TransferPolicy()) -> KnowledgeBase:
     """The working KB an episode starts from: what ``kb`` knows, as a *bounded* prior.
 
     Every imported (context, action) entry is shrunk to at most ``PRIOR_N_SAME`` pseudo-trials when it was learned
@@ -119,14 +141,18 @@ def tempered_prior(kb: KnowledgeBase, platform: str) -> KnowledgeBase:
     work.locomotion = {p: Counts(dict(c.c)) for p, c in kb.locomotion.items()}
     for key, per in kb.buttons.items():
         fam, sep, ctx = key.rpartition(FAMILY_SEP)
-        cap = PRIOR_N_SAME if sep and fam == platform else PRIOR_N_CROSS
+        cap = policy.prior_same if sep and fam == platform else policy.prior_cross
+        if cap <= 0:
+            continue
         ctx = ctx if sep else key
         for a, cnt in per.items():
             dst = work.buttons.setdefault(ctx, {}).setdefault(a, Counts())
             dst.c = dst.merge(_scaled_counts(cnt, cap)).c
     for key, acts in kb.values.items():
         fam, sep, ctx = key.rpartition(FAMILY_SEP)
-        cap = PRIOR_N_SAME if sep and fam == platform else PRIOR_N_CROSS
+        cap = policy.prior_same if sep and fam == platform else policy.prior_cross
+        if cap <= 0:
+            continue
         ctx = ctx if sep else key
         for a, st in acts.items():
             work.values.setdefault(ctx, {})[a] = work.values.get(ctx, {}).get(a, Stat()).merge(_scaled_stat(st, cap))
@@ -306,11 +332,14 @@ class _SigStore:
 class PixelAgent:
     """See the module docstring. ``learn=False`` freezes ``kb`` (a private clone adapts within the run)."""
 
-    def __init__(self, kb: KnowledgeBase, platform: str, seed: int, learn: bool = True) -> None:
+    def __init__(self, kb: KnowledgeBase, platform: str, seed: int, learn: bool = True,
+                 transfer: str = "bounded") -> None:
+        self.transfer = transfer
+        self.policy = TRANSFER_POLICIES[transfer]
         self.learn = learn
         self.shared_kb = kb
         self.prior = kb
-        self.work: KnowledgeBase = tempered_prior(kb, platform)  # decisions read and write this one
+        self.work: KnowledgeBase = tempered_prior(kb, platform, self.policy)  # decisions read and write this one
         self.live = KnowledgeBase.empty()  # this episode's evidence only, keyed by console family
         self._out: KnowledgeBase | None = None
         self.platform = platform
@@ -527,6 +556,22 @@ class PixelAgent:
         cnt = self.work.buttons.get(ctx, {}).get(button)
         return 0 if cnt is None else int(cnt.total)
 
+    def _n_live(self, ctx: str, group: list[str]) -> int:
+        """Trials of these actions in *this* episode (the exploration term never counts imported pseudo-trials)."""
+        if not self.policy.live_explore:
+            return self._stat(ctx, group, ())[0]
+        per = self.live.buttons.get(_family_key(self.platform, ctx), {})
+        return sum(int(per[a].total) for a in group if a in per)
+
+    def _score(self, ctx: str, group: list[str], goal: tuple[str, ...], total: int) -> float:
+        """UCB score. An action never tried in this episode goes first (prior knowledge only orders those: the
+        higher its imported value, the earlier); the bonus shrinks with this episode's trials only."""
+        n_work, base = self._stat(ctx, group, goal)
+        n = self._n_live(ctx, group)
+        if n == 0:
+            return math.inf if n_work == 0 else UNTRIED + base
+        return base + UCB_C * math.sqrt(math.log(total) / n)
+
     def _is_dead(self, ctx: str, button: str) -> bool:
         cnt = self.work.buttons.get(ctx, {}).get(button)
         if cnt is None or cnt.total < DEAD_MIN_N:
@@ -562,11 +607,8 @@ class PixelAgent:
         groups: list[list[str]] = [[a] for a in live_b]
         if live_c and not (groups and self._touch_is_dead(ctx, live_c)):
             groups.append(live_c)
-        total = sum(self._stat(ctx, g, goal)[0] for g in groups) + 1
-        scores: list[float] = []
-        for g in groups:
-            n, base = self._stat(ctx, g, goal)
-            scores.append(math.inf if n == 0 else base + UCB_C * math.sqrt(math.log(total) / n))
+        total = sum(self._n_live(ctx, g) for g in groups) + 1
+        scores = [self._score(ctx, g, goal, total) for g in groups]
         best = max(scores)
         tied = [g for g, sc in zip(groups, scores) if sc >= best - 1e-9]
         pick = tied[int(self.rng.integers(len(tied)))]
@@ -581,11 +623,8 @@ class PixelAgent:
         return n >= DEAD_MIN_N * len(cells) and nothing / n >= DEAD_SHARE
 
     def _ucb_cells(self, ctx: str, cells: list[str], goal: tuple[str, ...]) -> str:
-        total = sum(self._n_tried(ctx, a) for a in cells) + 1
-        scores: list[float] = []
-        for a in cells:
-            n, base = self._stat(ctx, [a], goal)
-            scores.append(math.inf if n == 0 else base + UCB_C * math.sqrt(math.log(total) / n))
+        total = sum(self._n_live(ctx, [a]) for a in cells) + 1
+        scores = [self._score(ctx, [a], goal, total) for a in cells]
         best = max(scores)
         tied = [a for a, sc in zip(cells, scores) if sc >= best - 1e-9]
         return tied[int(self.rng.integers(len(tied)))]

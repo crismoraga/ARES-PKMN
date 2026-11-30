@@ -27,10 +27,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", default="", help="result json path")
     ap.add_argument("--no-learn", action="store_true", help="freeze the input KB (a private clone adapts in-run)")
     ap.add_argument("--nds-backend", default=None)
+    ap.add_argument("--transfer", default="bounded", help="how the input KB is used: naive|family|bounded|family_bounded")
     args = ap.parse_args(argv)
     kb = KnowledgeBase.empty() if args.kb_in.lower() == "none" else KnowledgeBase.load(args.kb_in)
     res = run_t1(args.game, kb, args.seed, args.max_frames, learn=not args.no_learn, nds_backend=args.nds_backend,
-                 kb_out=args.kb_out or None)
+                 kb_out=args.kb_out or None, transfer=args.transfer)
     res.pop("kb")
     if args.json:
         out = Path(args.json)
