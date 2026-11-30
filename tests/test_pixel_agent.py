@@ -151,10 +151,11 @@ def test_learns_which_button_advances_text() -> None:
     ag = PixelAgent(kb, "gb", 0)
     fv = text_world()
     run(ag, fv, 45)
-    assert kb.button_for("text", "text_advanced", list(CORE)) == "A"
-    assert kb.buttons["text"]["A"].prob("text_advanced") > 0.8
+    kb = ag.kb  # the KB the episode hands on: input + evidence, keyed by console family
+    assert kb.button_for("gb|text", "text_advanced", list(CORE)) == "A"
+    assert kb.buttons["gb|text"]["A"].prob("text_advanced") > 0.8
     for b in DIRS:  # directions were tried and found useless in this context
-        assert kb.buttons["text"][b].c.get("nothing", 0) >= 1
+        assert kb.buttons["gb|text"][b].c.get("nothing", 0) >= 1
     # exploitation: with what it learned the agent picks A, and drops the useless buttons
     picks = [ag._ucb_pick("text", list(CORE), goal=("text_advanced",)) for _ in range(20)]
     assert picks.count("A") == 20
@@ -163,6 +164,24 @@ def test_learns_which_button_advances_text() -> None:
     fv2 = text_world()
     presses = [t[1] for t in run(fresh, fv2, 25)]
     assert presses.count("A") >= 15
+
+
+def test_imported_knowledge_is_a_bounded_prior() -> None:
+    """Thousands of imported trials shrink to a few pseudo-trials (more when learned on the same console family),
+    so the current game's evidence takes over quickly."""
+    from ares_u.pixel.agent import PRIOR_N_CROSS, PRIOR_N_SAME, tempered_prior
+
+    kb = KnowledgeBase.empty()
+    for _ in range(3000):
+        kb.record_button("nds|text", "B", "nothing")
+        kb.record_button("gb|text", "A", "text_advanced")
+        kb.record_value("gb|text", "A", 1.0)
+    work = tempered_prior(kb, "gb")
+    assert abs(work.buttons["text"]["A"].total - PRIOR_N_SAME) < 1e-9
+    assert abs(work.buttons["text"]["B"].total - PRIOR_N_CROSS) < 1e-9
+    assert work.values["text"]["A"].n == int(PRIOR_N_SAME) and work.values["text"]["A"].mean == 1.0
+    ag = PixelAgent(kb, "gb", 0)
+    assert ag.kb.sha256() == kb.merge(KnowledgeBase.empty()).sha256()  # nothing learned yet: input unchanged
 
 
 def test_frozen_kb_is_not_modified() -> None:
@@ -178,7 +197,7 @@ def test_field_exploration_dead_reckons_and_learns_tile_size() -> None:
     ag = PixelAgent(kb, "gb", 3)
     recs = run(ag, walk_world(), 40)
     assert any(o == "moved" for _, _, o in recs)
-    assert kb.tile_px("gb") == 16
+    assert ag.kb.tile_px("gb") == 16
     assert any(c == "field" for c, _, _ in recs)  # scrolling promoted the context from scene to field
     assert len(ag._visits) >= 4
 
@@ -229,13 +248,15 @@ def test_agent_without_touch_never_touches() -> None:
 def test_touch_agent_discovers_touch_when_buttons_do_nothing() -> None:
     kb = KnowledgeBase.empty()
     fv = TouchFakeView()
-    recs = run(PixelAgent(kb, "nds", 0), fv, 60)
+    ag = PixelAgent(kb, "nds", 0)
+    recs = run(ag, fv, 60)
+    kb = ag.kb
     assert fv.taps, "the agent never tried the touch screen"
     touched = [(b, o) for _, b, o in recs if b.startswith(TOUCH_PREFIX)]
     assert any(o == "screen_changed" for _, o in touched)
-    assert all(not b.startswith(TOUCH_PREFIX) or b in kb.buttons[c] for c, b, _ in recs)
-    assert any(a.startswith(TOUCH_PREFIX) for a in kb.buttons["scene"])
-    assert any(a.startswith(TOUCH_PREFIX) for a in kb.values["scene"])
+    assert all(not b.startswith(TOUCH_PREFIX) or b in kb.buttons["nds|" + c] for c, b, _ in recs)
+    assert any(a.startswith(TOUCH_PREFIX) for a in kb.buttons["nds|scene"])
+    assert any(a.startswith(TOUCH_PREFIX) for a in kb.values["nds|scene"])
     assert all(0 <= x < W and 0 <= y < H for x, y in fv.taps)
 
 

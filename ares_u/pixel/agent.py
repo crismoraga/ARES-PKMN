@@ -43,9 +43,9 @@ from numpy.typing import NDArray
 from scipy import ndimage
 
 from ares_u.pixel import vision as V
-from ares_u.pixel.kb import KnowledgeBase
+from ares_u.pixel.kb import Counts, KnowledgeBase, Stat
 
-AGENT_VERSION = "pixel-agent-0.1"
+AGENT_VERSION = "pixel-agent-0.2"
 
 DIRS: tuple[str, ...] = ("UP", "DOWN", "LEFT", "RIGHT")
 DELTA: dict[str, tuple[int, int]] = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
@@ -87,6 +87,50 @@ TOUCH_EDGE = 40  # colour step between neighbouring pixels that outlines a butto
 TOUCH_BLOB_MIN = 0.003  # bounds of a button-sized region, as fractions of the touch screen area
 TOUCH_BLOB_MAX = 0.12
 MENU_RUN_EXIT = 14  # consecutive menu steps after which the learned "close" button is preferred
+PRIOR_N_SAME = 6.0  # max pseudo-trials an imported (context, action) brings when learned on the same console family
+PRIOR_N_CROSS = 2.0  # same, learned on another console family (or of unknown family)
+FAMILY_SEP = "|"  # KB context keys written by this agent are "<console family>|<context>"
+
+
+def _family_key(platform: str, ctx: str) -> str:
+    return f"{platform}{FAMILY_SEP}{ctx}"
+
+
+def _scaled_counts(cnt: Counts, cap: float) -> Counts:
+    total = cnt.total
+    f = 1.0 if total <= cap or total <= 0 else cap / total
+    return Counts({k: v * f for k, v in cnt.c.items()})
+
+
+def _scaled_stat(st: Stat, cap: float) -> Stat:
+    n = min(st.n, max(1, int(round(cap))))
+    return Stat(n, st.mean, st.m2 * (n / st.n) if st.n else 0.0)
+
+
+def tempered_prior(kb: KnowledgeBase, platform: str) -> KnowledgeBase:
+    """The working KB an episode starts from: what ``kb`` knows, as a *bounded* prior.
+
+    Every imported (context, action) entry is shrunk to at most ``PRIOR_N_SAME`` pseudo-trials when it was learned
+    on this console family and ``PRIOR_N_CROSS`` otherwise (both tiers add up), so evidence from the game being
+    played overrides imported beliefs after a few presses instead of being drowned by thousands of trials from
+    other games (the failure of naive transfer). Locomotion is already keyed by console family and is copied
+    as is; screen-mode prototypes are per game and are not imported."""
+    work = KnowledgeBase.empty()
+    work.locomotion = {p: Counts(dict(c.c)) for p, c in kb.locomotion.items()}
+    for key, per in kb.buttons.items():
+        fam, sep, ctx = key.rpartition(FAMILY_SEP)
+        cap = PRIOR_N_SAME if sep and fam == platform else PRIOR_N_CROSS
+        ctx = ctx if sep else key
+        for a, cnt in per.items():
+            dst = work.buttons.setdefault(ctx, {}).setdefault(a, Counts())
+            dst.c = dst.merge(_scaled_counts(cnt, cap)).c
+    for key, acts in kb.values.items():
+        fam, sep, ctx = key.rpartition(FAMILY_SEP)
+        cap = PRIOR_N_SAME if sep and fam == platform else PRIOR_N_CROSS
+        ctx = ctx if sep else key
+        for a, st in acts.items():
+            work.values.setdefault(ctx, {})[a] = work.values.get(ctx, {}).get(a, Stat()).merge(_scaled_stat(st, cap))
+    return work
 
 
 class View(Protocol):
@@ -265,7 +309,10 @@ class PixelAgent:
     def __init__(self, kb: KnowledgeBase, platform: str, seed: int, learn: bool = True) -> None:
         self.learn = learn
         self.shared_kb = kb
-        self.kb: KnowledgeBase = kb if learn else KnowledgeBase.from_json(kb.to_json())
+        self.prior = kb
+        self.work: KnowledgeBase = tempered_prior(kb, platform)  # decisions read and write this one
+        self.live = KnowledgeBase.empty()  # this episode's evidence only, keyed by console family
+        self._out: KnowledgeBase | None = None
         self.platform = platform
         self.seed = seed
         self.rng = np.random.default_rng(seed)
@@ -281,7 +328,7 @@ class PixelAgent:
         self._field_steps = 0
         self._last_move_fs = -10 ** 9
         self._menu_run = 0
-        self._tile: int | None = self.kb.tile_px(platform)
+        self._tile: int | None = self.work.tile_px(platform)
         # per-area dead reckoning
         self._pos = (0, 0)
         self._visits: dict[tuple[int, int], int] = {(0, 0): 1}
@@ -292,6 +339,16 @@ class PixelAgent:
         self._arms: dict[str, tuple[int, int]] = {}
 
     # ------------------------------------------------------------------ public
+    @property
+    def kb(self) -> KnowledgeBase:
+        """The KB this episode hands on: the input KB plus this episode's evidence (the input KB when frozen).
+        The same object is returned until the agent learns something new, so ``credit`` then ``save`` work."""
+        if not self.learn:
+            return self.prior
+        if self._out is None:
+            self._out = self.prior.merge(self.live)
+        return self._out
+
     def step(self, view: View) -> StepRecord:
         """Observe, pick a button, press it, settle, label the consequence, learn."""
         if self._frame is None or self._percept is None:
@@ -419,8 +476,10 @@ class PixelAgent:
         mx, my = -dx, -dy  # the player's displacement is the opposite of the background's
         mag = max(abs(mx), abs(my))
         if 6 <= mag <= 40:
-            self.kb.record_step(self.platform, mag)
-            self._tile = self.kb.tile_px(self.platform)
+            self.work.record_step(self.platform, mag)
+            self.live.record_step(self.platform, mag)
+            self._out = None
+            self._tile = self.work.tile_px(self.platform)
         tiles = max(1, int(round(mag / max(1, self._tile_px(frame)))))
         if abs(mx) >= abs(my):
             step = (int(math.copysign(tiles, mx)), 0)
@@ -441,10 +500,10 @@ class PixelAgent:
     # ------------------------------------------------------------------ learning
     def _note_mode(self, sig: NDArray[np.float32]) -> None:
         vec = [float(x) for x in sig]
-        pid, _ = self.kb.modes.classify(vec, MODE_THR)
-        if pid is None and len(self.kb.modes.entries) >= MODE_CAP:
+        pid, _ = self.live.modes.classify(vec, MODE_THR)
+        if pid is None and len(self.live.modes.entries) >= MODE_CAP:
             return
-        self.kb.modes.observe(vec, MODE_THR)
+        self.live.modes.observe(vec, MODE_THR)
 
     def _learn(self, ctx: str, button: str, outcome: str, reward: float, p1: Percept,
                record_button: bool = True) -> None:
@@ -454,18 +513,22 @@ class PixelAgent:
                 self._blocked[edge] = self._blocked.get(edge, 0) + 1
         self._last_blocked = outcome == "blocked"
         self._note_mode(p1.sig)
-        # kb.buttons / kb.values are always written: with learn=False they are the private clone
+        # the working KB always learns (with learn=False the input KB is left untouched)
+        fam = _family_key(self.platform, ctx)
         if record_button:
-            self.kb.record_button(ctx, button, outcome)
-        self.kb.record_value(ctx, button, reward)
+            self.work.record_button(ctx, button, outcome)
+            self.live.record_button(fam, button, outcome)
+        self.work.record_value(ctx, button, reward)
+        self.live.record_value(fam, button, reward)
+        self._out = None
 
     # ------------------------------------------------------------------ selection
     def _n_tried(self, ctx: str, button: str) -> int:
-        cnt = self.kb.buttons.get(ctx, {}).get(button)
+        cnt = self.work.buttons.get(ctx, {}).get(button)
         return 0 if cnt is None else int(cnt.total)
 
     def _is_dead(self, ctx: str, button: str) -> bool:
-        cnt = self.kb.buttons.get(ctx, {}).get(button)
+        cnt = self.work.buttons.get(ctx, {}).get(button)
         if cnt is None or cnt.total < DEAD_MIN_N:
             return False
         return cnt.c.get("nothing", 0.0) / cnt.total >= DEAD_SHARE
@@ -475,14 +538,14 @@ class PixelAgent:
         probability when ``goal`` is given, else the mean novelty reward."""
         n, acc = 0, 0.0
         for a in group:
-            cnt = self.kb.buttons.get(ctx, {}).get(a)
+            cnt = self.work.buttons.get(ctx, {}).get(a)
             if cnt is None or cnt.total <= 0:
                 continue
             n += int(cnt.total)
             if goal:
                 acc += sum(cnt.c.get(o, 0.0) for o in goal)
             else:
-                st = self.kb.values.get(ctx, {}).get(a)
+                st = self.work.values.get(ctx, {}).get(a)
                 acc += 0.0 if st is None else st.mean * cnt.total
         return n, (acc / n if n else 0.0)
 
@@ -514,7 +577,7 @@ class PixelAgent:
     def _touch_is_dead(self, ctx: str, cells: list[str]) -> bool:
         """Touching has been tried on every offered cell, enough times, and nothing happened."""
         n = sum(self._n_tried(ctx, a) for a in cells)
-        nothing = sum(self.kb.buttons[ctx][a].c.get("nothing", 0.0) for a in cells if self._n_tried(ctx, a) > 0)
+        nothing = sum(self.work.buttons[ctx][a].c.get("nothing", 0.0) for a in cells if self._n_tried(ctx, a) > 0)
         return n >= DEAD_MIN_N * len(cells) and nothing / n >= DEAD_SHARE
 
     def _ucb_cells(self, ctx: str, cells: list[str], goal: tuple[str, ...]) -> str:
@@ -552,7 +615,7 @@ class PixelAgent:
         if ctx == "text":
             return self._ucb_pick(ctx, core + arms, goal=("text_advanced",))
         if ctx in ("menu", "battle_menu") and self._menu_run >= MENU_RUN_EXIT:
-            closer = self.kb.button_for(ctx, "menu_closed", core, min_n=1)
+            closer = self.work.button_for(ctx, "menu_closed", core, min_n=1)
             if closer is not None and float(self.rng.random()) < 0.5:
                 return closer
         actions = core + arms + ([WAIT] if ctx in ("blank", "scene", "battle") else [])
