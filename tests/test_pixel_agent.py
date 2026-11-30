@@ -16,7 +16,8 @@ from numpy.typing import NDArray
 
 from ares_u.gal.games import GAMES
 from ares_u.pixel import agent as agent_mod
-from ares_u.pixel.agent import CORE, DIRS, PixelAgent, perceive
+from ares_u.pixel import vision as V
+from ares_u.pixel.agent import CORE, DIRS, TOUCH_PREFIX, PixelAgent, perceive, touch_arms
 from ares_u.pixel.kb import KnowledgeBase
 from ares_u.pixel.tasks import AgentView
 from tests.test_pixel_vision import SIZES, dialog_frame, hp_frame, menu_frame, view, world
@@ -182,17 +183,100 @@ def test_field_exploration_dead_reckons_and_learns_tile_size() -> None:
     assert len(ag._visits) >= 4
 
 
+# ------------------------------------------------------------------------------------------- touch
+class TouchFakeView(FakeView):
+    """Buttons do nothing; a tap at a point inside the lower-right half flips the scene (state 0 <-> 1)."""
+
+    can_touch = True
+
+    def __init__(self) -> None:
+        super().__init__(0, lambda s, b: s, lambda s: view(world(H, W, seed=20 + s), H, W, 40, 40))
+        self.taps: list[tuple[int, int]] = []
+
+    def touch(self, x: int, y: int, hold: int = 8, release: int = 8) -> None:
+        self.taps.append((x, y))
+        if x >= W // 3 and y >= H // 3:
+            self.state = 1 - self.state
+        self._frames += hold + release
+
+
+def stacked_frame() -> Frame:
+    top = np.zeros((192, 256, 3), np.uint8) + 90
+    bottom = dialog_frame(192, 256, text=8, seed=2)
+    return np.concatenate([top, bottom], axis=0)
+
+
+def test_touch_arms_are_location_keys_on_the_bottom_screen() -> None:
+    arms = touch_arms(stacked_frame())
+    names = [f"{TOUCH_PREFIX}r{r}c{c}" for r in range(3) for c in range(3)]
+    assert arms and set(arms) < set(names)  # a framed box on the touch screen: only its cell is offered
+    assert all(0 <= x < 256 and 0 <= y < 192 for x, y in arms.values())
+    bx = V.find_boxes(stacked_frame())
+    assert any(abs(arms[k][0] - b.center[0]) <= 1 and abs(arms[k][1] - (b.center[1] - 192)) <= 1
+               for k in arms for b in bx)  # tapped at the box centre, in touch-screen coordinates
+    plain = touch_arms(np.full((192, 256, 3), 90, np.uint8))  # nothing to see: pure 3x3 grid
+    assert list(plain) == names
+    assert plain["touch:r0c0"] == (42, 32) and plain["touch:r2c2"] == (213, 160)
+    assert touch_arms(stacked_frame()) == arms  # deterministic
+
+
+def test_agent_without_touch_never_touches() -> None:
+    fv = walk_world()
+    recs = run(PixelAgent(KnowledgeBase.empty(), "gb", 0), fv, 30)
+    assert all(not b.startswith(TOUCH_PREFIX) for _, b, _ in recs)
+
+
+def test_touch_agent_discovers_touch_when_buttons_do_nothing() -> None:
+    kb = KnowledgeBase.empty()
+    fv = TouchFakeView()
+    recs = run(PixelAgent(kb, "nds", 0), fv, 60)
+    assert fv.taps, "the agent never tried the touch screen"
+    touched = [(b, o) for _, b, o in recs if b.startswith(TOUCH_PREFIX)]
+    assert any(o == "screen_changed" for _, o in touched)
+    assert all(not b.startswith(TOUCH_PREFIX) or b in kb.buttons[c] for c, b, _ in recs)
+    assert any(a.startswith(TOUCH_PREFIX) for a in kb.buttons["scene"])
+    assert any(a.startswith(TOUCH_PREFIX) for a in kb.values["scene"])
+    assert all(0 <= x < W and 0 <= y < H for x, y in fv.taps)
+
+
+def test_touch_agent_is_deterministic() -> None:
+    a = run(PixelAgent(KnowledgeBase.empty(), "nds", 5), TouchFakeView(), 40)
+    b = run(PixelAgent(KnowledgeBase.empty(), "nds", 5), TouchFakeView(), 40)
+    c = run(PixelAgent(KnowledgeBase.empty(), "nds", 6), TouchFakeView(), 40)
+    assert a == b
+    assert a != c
+
+
 # ------------------------------------------------------------------------------------------- isolation
 def test_agent_view_exposes_only_screen_and_pad() -> None:
     env = SimpleNamespace(observe=lambda: np.zeros((H, W, 3), np.uint8), press=lambda *a: None, wait=lambda n: None,
                           frame_count=7, referee=object(), load_state=lambda s: None, _bridge=object())
     v = AgentView(env)  # type: ignore[arg-type]
     public = {n for n in dir(v) if not n.startswith("_")}
-    assert public == {"observe", "press", "wait", "frames", "buttons"}
+    assert public == {"observe", "press", "wait", "frames", "buttons", "can_touch"}
+    assert v.can_touch is False and not hasattr(v, "touch")
     for forbidden in ("load_state", "save_state", "referee", "env", "_bridge", "_env", "log", "touch"):
         assert not hasattr(v, forbidden)
     assert v.frames == 7 and "A" in v.buttons and "START" in v.buttons
     assert not hasattr(v, "__dict__")
+
+
+def test_agent_view_touch_only_on_touch_consoles() -> None:
+    taps: list[tuple[int, ...]] = []
+    base = dict(observe=lambda: np.zeros((H, W, 3), np.uint8), press=lambda *a: None, wait=lambda n: None,
+                frame_count=3, referee=object(), load_state=lambda s: None, _bridge=object())
+    gba = AgentView(SimpleNamespace(console="gba", touch=lambda *a: taps.append(a), **base))  # type: ignore[arg-type]
+    assert gba.can_touch is False and not hasattr(gba, "touch")
+    nds = AgentView(SimpleNamespace(console="nds", touch=lambda *a: taps.append(a), **base))  # type: ignore[arg-type]
+    assert nds.can_touch is True
+    tap: Any = nds.touch  # type: ignore[attr-defined]
+    tap(10, 20)
+    tap(1, 2, 3, 4)
+    assert taps == [(10, 20, 8, 8), (1, 2, 3, 4)]
+    public = {n for n in dir(nds) if not n.startswith("_")}
+    assert public == {"observe", "press", "wait", "frames", "buttons", "can_touch", "touch"}
+    for forbidden in ("load_state", "save_state", "referee", "env", "_bridge", "_env", "log"):
+        assert not hasattr(nds, forbidden)
 
 
 def test_agent_source_has_no_referee_and_no_game_constants() -> None:

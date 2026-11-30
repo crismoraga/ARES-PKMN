@@ -20,16 +20,27 @@ One decision per :meth:`PixelAgent.step`:
    ``text_advanced``, ``menu_opened``, ``menu_closed``, ``cursor_moved``, ``screen_changed``,
    ``minor_change``, ``nothing``) and written to the KB together with a novelty reward.
 
+On consoles whose interface includes a touch screen (the view says ``can_touch``) the agent also has *touch
+arms*: one per cell of a coarse 3x3 partition of the touch screen, named ``touch:r{row}c{col}``. The point tapped
+for a cell is the centre of a tappable-looking target (framed boxes from ``vision.find_boxes`` and compact regions
+outlined by strong colour edges: buttons, keys; the largest ``TOUCH_BOXES``) whose centre falls in the cell (a
+second target in a cell gets a ``.1`` suffix); only the targets are offered, or all nine cells (tapped at the cell
+centre) when the touch screen shows none. The names are location keys, not coordinates, so what is learned about them is
+transferable between games. They are labelled and recorded exactly like buttons and compete with them under the
+same UCB / epsilon logic; pooled into one entry of the bandit (the touch screen is one more way to act, its many
+cells must not drown the pad) and, when that entry wins, the cell is chosen among the arms by the same rule.
+
 Everything is deterministic given (seed, KB, start state).
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy import ndimage
 
 from ares_u.pixel import vision as V
 from ares_u.pixel.kb import KnowledgeBase
@@ -68,6 +79,13 @@ DEAD_SHARE = 0.8
 UCB_C = 0.5
 EPS_BASE = 0.04
 BLOCK_AFTER = 2  # failed presses before an edge counts as blocked
+TOUCH_PREFIX = "touch:"
+TOUCH_GRID = 3  # touch arms are the cells of a TOUCH_GRID x TOUCH_GRID partition of the touch screen
+TOUCH_BOXES = 6  # tap targets (largest first) offered at a time
+TOUCH_PATIENCE = 12  # steps without a new screen after which the touch screen is tried (buttons come first)
+TOUCH_EDGE = 40  # colour step between neighbouring pixels that outlines a button
+TOUCH_BLOB_MIN = 0.003  # bounds of a button-sized region, as fractions of the touch screen area
+TOUCH_BLOB_MAX = 0.12
 MENU_RUN_EXIT = 14  # consecutive menu steps after which the learned "close" button is preferred
 
 
@@ -85,6 +103,9 @@ class View(Protocol):
     def press(self, buttons: frozenset[str], hold: int = 8, release: int = 8) -> None: ...
 
     def wait(self, frames: int) -> None: ...
+
+    # touch-capable views also provide ``can_touch: bool = True`` and
+    # ``touch(x, y, hold=8, release=8)`` (bottom-screen pixel coordinates); the agent probes them with getattr.
 
 
 @dataclass
@@ -151,6 +172,70 @@ def _changed_fraction(a: NDArray[np.uint8], b: NDArray[np.uint8]) -> float:
     return float((np.abs(a.astype(np.int16) - b.astype(np.int16)).max(axis=2) > PIX_DIFF).mean())
 
 
+def _touch_cell(x: float, y: float, w: int, h: int) -> tuple[int, int]:
+    return (min(TOUCH_GRID - 1, max(0, int(y * TOUCH_GRID / h))), min(TOUCH_GRID - 1, max(0, int(x * TOUCH_GRID / w))))
+
+
+def _touch_blobs(rgb: NDArray[np.uint8]) -> list[tuple[int, int, int, int]]:
+    """Compact, button-sized regions of one screen: connected areas enclosed by strong colour edges (a button, a
+    key, an icon, a labelled field), as ``(x0, y0, x1, y1)``. Edges are steps above ``TOUCH_EDGE`` between
+    neighbouring pixels, so faint watermarks and gradients do not count."""
+    h, w = rgb.shape[:2]
+    pix = rgb.astype(np.int16)
+    edge = np.zeros((h, w), dtype=bool)
+    dx = np.abs(np.diff(pix, axis=1)).max(axis=2) > TOUCH_EDGE
+    edge[:, 1:] |= dx
+    edge[:, :-1] |= dx
+    dy = np.abs(np.diff(pix, axis=0)).max(axis=2) > TOUCH_EDGE
+    edge[1:] |= dy
+    edge[:-1] |= dy
+    mask = ndimage.binary_fill_holes(ndimage.binary_closing(edge, structure=np.ones((3, 3)), iterations=2))
+    labels, _ = ndimage.label(mask)
+    out: list[tuple[int, int, int, int]] = []
+    for sl in ndimage.find_objects(labels):
+        ys, xs = sl
+        bw, bh = xs.stop - xs.start, ys.stop - ys.start
+        if TOUCH_BLOB_MIN * h * w <= bw * bh <= TOUCH_BLOB_MAX * h * w and max(bw, bh) <= 8 * min(bw, bh):
+            out.append((xs.start, ys.start, xs.stop, ys.stop))
+    return out
+
+
+def touch_arms(frame: NDArray[np.uint8]) -> dict[str, tuple[int, int]]:
+    """``{arm name: (x, y)}`` for the touch screen of ``frame`` (the bottom screen of a stacked frame, else the
+    whole frame). Anything that looks tappable is a target: framed boxes (``vision.find_boxes``) and compact
+    regions bounded by strong colour edges (buttons, keys). The ``TOUCH_BOXES`` largest are arms, tapped at their
+    centre and named after the cell of the 3x3 partition that holds the centre (a second target in the same cell
+    gets ``.1``, a third ``.2``, largest first). With no target in sight the arms are the nine cells, tapped at
+    the cell centre."""
+    y_off, rgb = V.screens(frame)[-1]
+    h, w = rgb.shape[:2]
+    targets = [(b.area, b.x0, b.y0 - y_off, b.x1, b.y1 - y_off) for b in V.find_boxes(frame, max_boxes=24)
+               if b.center[1] >= y_off]
+    for x0, y0, x1, y1 in _touch_blobs(rgb):
+        targets.append(((x1 - x0) * (y1 - y0), x0, y0, x1, y1))
+    targets.sort(key=lambda t: (-t[0], t[2], t[1]))
+    pts: list[tuple[int, int]] = []
+    for _, x0, y0, x1, y1 in targets:
+        pt = (min(w - 1, max(0, (x0 + x1) // 2)), min(h - 1, max(0, (y0 + y1) // 2)))
+        if all(abs(pt[0] - q[0]) + abs(pt[1] - q[1]) > 6 for q in pts):
+            pts.append(pt)
+        if len(pts) >= TOUCH_BOXES:
+            break
+    out: dict[str, tuple[int, int]] = {}
+    if pts:
+        used: dict[tuple[int, int], int] = {}
+        for x, y in pts:
+            cell = _touch_cell(x, y, w, h)
+            k = used.get(cell, 0)
+            used[cell] = k + 1
+            out[f"{TOUCH_PREFIX}r{cell[0]}c{cell[1]}" + (f".{k}" if k else "")] = (x, y)
+        return dict(sorted(out.items()))
+    for r in range(TOUCH_GRID):
+        for c in range(TOUCH_GRID):
+            out[f"{TOUCH_PREFIX}r{r}c{c}"] = (int((c + 0.5) * w / TOUCH_GRID), int((r + 0.5) * h / TOUCH_GRID))
+    return out
+
+
 class _SigStore:
     """Signatures seen this episode (growable matrix) for the novelty reward."""
 
@@ -204,6 +289,7 @@ class PixelAgent:
         self._last_dir: str | None = None
         self._last_blocked = False
         self.areas = 0
+        self._arms: dict[str, tuple[int, int]] = {}
 
     # ------------------------------------------------------------------ public
     def step(self, view: View) -> StepRecord:
@@ -215,10 +301,16 @@ class PixelAgent:
             self._note_mode(self._percept.sig)
         f0, p0 = self._frame, self._percept
         ctx = self._context(p0)
+        touch: Any = getattr(view, "touch", None)
+        stuck = self._since_novel >= TOUCH_PATIENCE
+        self._arms = touch_arms(f0) if (stuck and bool(getattr(view, "can_touch", False)) and touch is not None) else {}
         button = self._choose(ctx, view.buttons)
         start = view.frames
         if button == WAIT:
             view.wait(WAIT_FRAMES)
+        elif button in self._arms:
+            x, y = self._arms[button]
+            touch(x, y, HOLD, RELEASE_OTHER)
         else:
             view.press(frozenset({button}), HOLD, RELEASE_DIR if button in DIRS else RELEASE_OTHER)
         f1, settled = self._settle(view, f0)
@@ -378,26 +470,61 @@ class PixelAgent:
             return False
         return cnt.c.get("nothing", 0.0) / cnt.total >= DEAD_SHARE
 
-    def _ucb_pick(self, ctx: str, actions: list[str], goal: tuple[str, ...] = ()) -> str:
-        """UCB over (context, button): unseen buttons first (random order), then the learned goal probability
-        (``goal`` outcomes) or the novelty value, plus an exploration bonus; useless buttons are dropped."""
-        live = [a for a in actions if not self._is_dead(ctx, a)] or actions
-        total = sum(self._n_tried(ctx, a) for a in live) + 1
-        scores: list[float] = []
-        for a in live:
-            n = self._n_tried(ctx, a)
-            if n == 0:
-                scores.append(math.inf)
+    def _stat(self, ctx: str, group: list[str], goal: tuple[str, ...]) -> tuple[int, float]:
+        """``(tries, base value)`` of one action or of a group of actions pooled together: the learned goal
+        probability when ``goal`` is given, else the mean novelty reward."""
+        n, acc = 0, 0.0
+        for a in group:
+            cnt = self.kb.buttons.get(ctx, {}).get(a)
+            if cnt is None or cnt.total <= 0:
                 continue
+            n += int(cnt.total)
             if goal:
-                cnt = self.kb.buttons[ctx][a]
-                base = sum(cnt.c.get(o, 0.0) for o in goal) / cnt.total
+                acc += sum(cnt.c.get(o, 0.0) for o in goal)
             else:
                 st = self.kb.values.get(ctx, {}).get(a)
-                base = 0.0 if st is None else st.mean
-            scores.append(base + UCB_C * math.sqrt(math.log(total) / n))
+                acc += 0.0 if st is None else st.mean * cnt.total
+        return n, (acc / n if n else 0.0)
+
+    def _ucb_pick(self, ctx: str, actions: list[str], goal: tuple[str, ...] = ()) -> str:
+        """UCB over (context, button): unseen buttons first (random order), then the learned goal probability
+        (``goal`` outcomes) or the novelty value, plus an exploration bonus; useless buttons are dropped.
+
+        The touch arms are pooled into one extra entry (the touch screen is one more way to act, so its many cells
+        do not drown the pad). When that entry wins, the cell is picked among the arms by the same rule."""
+        buttons = [a for a in actions if not a.startswith(TOUCH_PREFIX)]
+        cells = [a for a in actions if a.startswith(TOUCH_PREFIX)]
+        live_b = [a for a in buttons if not self._is_dead(ctx, a)] or buttons
+        live_c = [a for a in cells if not self._is_dead(ctx, a)] or cells
+        groups: list[list[str]] = [[a] for a in live_b]
+        if live_c and not (groups and self._touch_is_dead(ctx, live_c)):
+            groups.append(live_c)
+        total = sum(self._stat(ctx, g, goal)[0] for g in groups) + 1
+        scores: list[float] = []
+        for g in groups:
+            n, base = self._stat(ctx, g, goal)
+            scores.append(math.inf if n == 0 else base + UCB_C * math.sqrt(math.log(total) / n))
         best = max(scores)
-        tied = [a for a, s in zip(live, scores) if s >= best - 1e-9]
+        tied = [g for g, sc in zip(groups, scores) if sc >= best - 1e-9]
+        pick = tied[int(self.rng.integers(len(tied)))]
+        if pick is live_c:
+            return self._ucb_cells(ctx, pick, goal)
+        return pick[0]
+
+    def _touch_is_dead(self, ctx: str, cells: list[str]) -> bool:
+        """Touching has been tried on every offered cell, enough times, and nothing happened."""
+        n = sum(self._n_tried(ctx, a) for a in cells)
+        nothing = sum(self.kb.buttons[ctx][a].c.get("nothing", 0.0) for a in cells if self._n_tried(ctx, a) > 0)
+        return n >= DEAD_MIN_N * len(cells) and nothing / n >= DEAD_SHARE
+
+    def _ucb_cells(self, ctx: str, cells: list[str], goal: tuple[str, ...]) -> str:
+        total = sum(self._n_tried(ctx, a) for a in cells) + 1
+        scores: list[float] = []
+        for a in cells:
+            n, base = self._stat(ctx, [a], goal)
+            scores.append(math.inf if n == 0 else base + UCB_C * math.sqrt(math.log(total) / n))
+        best = max(scores)
+        tied = [a for a, sc in zip(cells, scores) if sc >= best - 1e-9]
         return tied[int(self.rng.integers(len(tied)))]
 
     def _epsilon(self) -> float:
@@ -412,21 +539,28 @@ class PixelAgent:
         elif float(self.rng.random()) < self._epsilon():
             self._greedy_next = True  # after a random perturbation take the learned best action (e.g. START, then A)
             pool = list(allowed) + ([WAIT] if ctx in ("blank", "scene", "battle") else [])
-            return pool[int(self.rng.integers(len(pool)))]
+            if self._arms:
+                pool.append(TOUCH_PREFIX)  # the touch screen counts as one more "button"; the cell is drawn next
+            pick = pool[int(self.rng.integers(len(pool)))]
+            if pick == TOUCH_PREFIX:
+                names = list(self._arms)
+                pick = names[int(self.rng.integers(len(names)))]
+            return pick
         if ctx == "field":
             return self._choose_field(core)
+        arms = list(self._arms)
         if ctx == "text":
-            return self._ucb_pick(ctx, core, goal=("text_advanced",))
+            return self._ucb_pick(ctx, core + arms, goal=("text_advanced",))
         if ctx in ("menu", "battle_menu") and self._menu_run >= MENU_RUN_EXIT:
             closer = self.kb.button_for(ctx, "menu_closed", core, min_n=1)
             if closer is not None and float(self.rng.random()) < 0.5:
                 return closer
-        actions = core + ([WAIT] if ctx in ("blank", "scene", "battle") else [])
+        actions = core + arms + ([WAIT] if ctx in ("blank", "scene", "battle") else [])
         return self._ucb_pick(ctx, actions)
 
     def _choose_field(self, core: list[str]) -> str:
         dirs = [d for d in DIRS if d in core]
-        others = [b for b in core if b not in DIRS]
+        others = [b for b in core if b not in DIRS] + list(self._arms)
         poke = 0.45 if self._last_blocked else 0.03
         if others and (not dirs or float(self.rng.random()) < poke):
             return self._ucb_pick("field", others, goal=("text_advanced", "menu_opened"))

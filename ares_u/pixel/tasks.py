@@ -1,6 +1,7 @@
 """Tasks that run the pixel agent against an emulator and score it with the referee.
 
-``AgentView`` is the only handle the agent gets: ``observe``, ``press``, ``wait``, ``frames``, ``buttons``.
+``AgentView`` is the only handle the agent gets: ``observe``, ``press``, ``wait``, ``frames``, ``buttons`` and,
+on consoles with a touch screen (NDS: part of the console's interface, like the pad), ``can_touch`` and ``touch``.
 It has no RAM, no referee, no savestate access. The referee (RAM reader) lives here, on the scoring side of the
 wall, and its output is never passed to the agent.
 
@@ -34,9 +35,18 @@ CONFIRM_STEPS = 2
 
 
 class AgentView:
-    """Screen in, buttons out: the whole surface the agent can reach (no referee, no state load)."""
+    """Screen in, buttons out: the whole surface the agent can reach (no referee, no state load).
+
+    ``can_touch`` is True only on consoles with a touch screen (NDS); only then the view is a ``_TouchView`` that has
+    ``touch(x, y, hold, release)`` (bottom-screen pixel coordinates). Elsewhere there is no ``touch`` attribute."""
 
     __slots__ = ("_observe", "_press", "_wait", "_frames", "buttons")
+    can_touch: bool = False
+
+    def __new__(cls, env: PixelEnv) -> AgentView:
+        if cls is AgentView and getattr(env, "console", "") == "nds":
+            cls = _TouchView
+        return object.__new__(cls)
 
     def __init__(self, env: PixelEnv) -> None:
         self._observe: Callable[[], NDArray[np.uint8]] = env.observe
@@ -57,6 +67,20 @@ class AgentView:
 
     def wait(self, frames: int) -> None:
         self._wait(frames)
+
+
+class _TouchView(AgentView):
+    """``AgentView`` of a console with a touch screen."""
+
+    __slots__ = ("_touch",)
+    can_touch = True
+
+    def __init__(self, env: PixelEnv) -> None:
+        super().__init__(env)
+        self._touch: Callable[..., None] = env.touch
+
+    def touch(self, x: int, y: int, hold: int = 8, release: int = 8) -> None:
+        self._touch(x, y, hold, release)
 
 
 Pos = tuple[tuple[int, ...], int, int]
