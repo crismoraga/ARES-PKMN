@@ -475,6 +475,12 @@ def main() -> None:
     generated = ROOT / "informe" / "generated"
     generated.mkdir(parents=True, exist_ok=True)
     (generated / "tab_score.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")
+    compact = ["\\begin{tabular}{@{}cL{0.47\\textwidth}L{0.45\\textwidth}@{}}", "\\toprule",
+               " & Pregunta (experimento; criterio fijado antes de correr) & Resultado \\\\", "\\midrule"]
+    compact += [f"{SYMBOL[r['verdict']]} & {r['question']} ({r['source']}; {r['criterion']}) & {r['result']} \\\\"
+                for r in rows]
+    compact += ["\\bottomrule", "\\end{tabular}"]
+    (generated / "tab_score_compact.tex").write_text("\n".join(compact) + "\n", encoding="utf-8")
     per = 6  # slides: verdict, question and result only, 6 rows per slide
     for suffix, start in zip("abcd", range(0, len(rows), per)):
         part = rows[start:start + per]
