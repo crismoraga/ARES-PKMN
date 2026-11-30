@@ -45,7 +45,7 @@ from scipy import ndimage
 from ares_u.pixel import vision as V
 from ares_u.pixel.kb import Counts, KnowledgeBase, Stat
 
-AGENT_VERSION = "pixel-agent-0.3"
+AGENT_VERSION = "pixel-agent-0.4"  # 0.4: optional battle reward from HP bars (off by default)
 
 DIRS: tuple[str, ...] = ("UP", "DOWN", "LEFT", "RIGHT")
 DELTA: dict[str, tuple[int, int]] = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
@@ -184,6 +184,7 @@ class Percept:
     sig: NDArray[np.float32]
     marks: tuple[tuple[int, int], ...]
     has_text: bool
+    bars: tuple[float, ...] = ()  # HP gauge fills from top to bottom (battle screens only)
 
 
 @dataclass(frozen=True)
@@ -224,7 +225,8 @@ def perceive(frame: NDArray[np.uint8]) -> Percept:
     marks = tuple(sorted(V.cursor_marks(frame)))
     has_text = V.text_box(frame) is not None
     if len(bars) >= 2:
-        return Percept("battle_menu" if marks else "battle", sig, marks, has_text)
+        fills = tuple(float(b.fill) for b in sorted(bars, key=lambda b: b.box.as_tuple()[1]))
+        return Percept("battle_menu" if marks else "battle", sig, marks, has_text, fills)
     if marks:
         return Percept("menu", sig, marks, has_text)
     if has_text:
@@ -333,7 +335,13 @@ class PixelAgent:
     """See the module docstring. ``learn=False`` freezes ``kb`` (a private clone adapts within the run)."""
 
     def __init__(self, kb: KnowledgeBase, platform: str, seed: int, learn: bool = True,
-                 transfer: str = "bounded") -> None:
+                 transfer: str = "bounded", hp_reward: float = 0.0) -> None:
+        # hp_reward > 0: in battle, a drop of the TOP HP gauge (the opponent's in every generation) is rewarded and a
+        # drop of the BOTTOM one (the player's) is penalised at half weight. Pixels only; 0 keeps 0.3 behaviour.
+        self.hp_reward = hp_reward
+        self._foe_fill: float | None = None
+        self._own_fill: float | None = None
+        self._calm = 0
         self.transfer = transfer
         self.policy = TRANSFER_POLICIES[transfer]
         self.learn = learn
@@ -403,6 +411,8 @@ class PixelAgent:
         p1 = perceive(f1)
         outcome = self._label(ctx, button, p0, p1, f0, f1)
         reward = 1.0 if self._sigs.novel(p1.sig, NOVEL_DIST) else 0.0
+        if self.hp_reward > 0.0:
+            reward += self._battle_reward(p1)
         self._sigs.add(p1.sig)
         self._since_novel = 0 if reward > 0 else self._since_novel + 1
         self._menu_run = self._menu_run + 1 if _is_menu(p1.raw) else 0
@@ -417,6 +427,23 @@ class PixelAgent:
         self.outcome_counts.setdefault(ctx, {})
         self.outcome_counts[ctx][outcome] = self.outcome_counts[ctx].get(outcome, 0) + 1
         return rec
+
+    def _battle_reward(self, p: Percept) -> float:
+        """Damage seen on the HP gauges since the last battle frame (top = opponent, bottom = player)."""
+        if len(p.bars) < 2:
+            self._calm += 1
+            if self._calm > 8:  # out of battle for a while: the next gauges belong to a new battle
+                self._foe_fill = self._own_fill = None
+            return 0.0
+        self._calm = 0
+        foe, own = p.bars[0], p.bars[-1]
+        r = 0.0
+        if self._foe_fill is not None and foe < self._foe_fill - 0.02:
+            r += self.hp_reward * min(1.0, 3.0 * (self._foe_fill - foe))
+        if self._own_fill is not None and own < self._own_fill - 0.02:
+            r -= 0.5 * self.hp_reward * min(1.0, 3.0 * (self._own_fill - own))
+        self._foe_fill, self._own_fill = foe, own
+        return r
 
     # ------------------------------------------------------------------ context
     def _context(self, p: Percept) -> str:
