@@ -45,7 +45,7 @@ from scipy import ndimage
 from ares_u.pixel import vision as V
 from ares_u.pixel.kb import Counts, KnowledgeBase, Stat
 
-AGENT_VERSION = "pixel-agent-0.4"  # 0.4: optional battle reward from HP bars (off by default)
+AGENT_VERSION = "pixel-agent-0.5"  # 0.4: optional HP-gauge battle reward; 0.5: optional damage-only reward in battle
 
 DIRS: tuple[str, ...] = ("UP", "DOWN", "LEFT", "RIGHT")
 DELTA: dict[str, tuple[int, int]] = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
@@ -335,10 +335,13 @@ class PixelAgent:
     """See the module docstring. ``learn=False`` freezes ``kb`` (a private clone adapts within the run)."""
 
     def __init__(self, kb: KnowledgeBase, platform: str, seed: int, learn: bool = True,
-                 transfer: str = "bounded", hp_reward: float = 0.0) -> None:
+                 transfer: str = "bounded", hp_reward: float = 0.0, battle_goal_only: bool = False) -> None:
         # hp_reward > 0: in battle, a drop of the TOP HP gauge (the opponent's in every generation) is rewarded and a
         # drop of the BOTTOM one (the player's) is penalised at half weight. Pixels only; 0 keeps 0.3 behaviour.
         self.hp_reward = hp_reward
+        # battle_goal_only: inside a battle (two HP gauges on screen) the reward is the damage signal alone; visual
+        # novelty (opening the bag, the party list...) is not rewarded there. Outside battles nothing changes.
+        self.battle_goal_only = battle_goal_only
         self._foe_fill: float | None = None
         self._own_fill: float | None = None
         self._calm = 0
@@ -412,7 +415,9 @@ class PixelAgent:
         outcome = self._label(ctx, button, p0, p1, f0, f1)
         reward = 1.0 if self._sigs.novel(p1.sig, NOVEL_DIST) else 0.0
         if self.hp_reward > 0.0:
-            reward += self._battle_reward(p1)
+            in_battle = len(p0.bars) >= 2 or len(p1.bars) >= 2
+            hp = self._battle_reward(p1)
+            reward = hp if (self.battle_goal_only and in_battle) else reward + hp
         self._sigs.add(p1.sig)
         self._since_novel = 0 if reward > 0 else self._since_novel + 1
         self._menu_run = self._menu_run + 1 if _is_menu(p1.raw) else 0

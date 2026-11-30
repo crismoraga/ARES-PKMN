@@ -376,9 +376,29 @@ def pixel_kb_rows() -> list[dict[str, str]]:
     return rows
 
 
+def t3_rows() -> list[dict[str, str]]:
+    """T3 (battle from checkpoints, scripts/pixel_t3.py): paired primary score per checkpoint x seed, sign test."""
+    rep = load(ROOT / "artifacts" / "pixel" / "t3" / "report.json")
+    specs = (("empty|chain", "¿Combate mejor en un juego nuevo con lo aprendido en los anteriores? (solo píxeles)"),
+             ("ppo|empty", "¿Nuestro agente combate mejor que PPO (CNN entrenada en 5 juegos)?"),
+             ("mash_a|empty", "¿Nuestro agente combate mejor que la heurística \\emph{siempre A}?"))
+    rows = []
+    for key, question in specs:
+        metric = "puntaje primario por punto de control (CP-B: gana y cuán rápido; CP-A: combates superados), pareado"
+        crit = "más pares mejores que peores, test de signos $p<0.05$"
+        c = (rep or {}).get(key)
+        if not c:
+            rows.append(row(question, metric, crit, "--", PENDING, "T3"))
+            continue
+        ok = c["better"] > c["worse"] and c["p"] < 0.05
+        rows.append(row(question, metric, crit, f"{c['better']} mejor / {c['worse']} peor de {c['n']}; $p$={c['p']:.2g}",
+                        PASS if ok else FAIL, "T3"))
+    return rows
+
+
 def build() -> list[dict[str, str]]:
     rows = [metric_validity(), *battle_rows(), cross_console(), *curriculum_rows(), places_row(), *place_novelty_rows(),
-            *evolution_rows(), *pixel_kb_rows()]
+            *evolution_rows(), *pixel_kb_rows(), *t3_rows()]
     rows.append(row("¿Termina el juego?", "medallas obtenidas", "$\\geq 1$ medalla", "0 (no se persigue la historia)",
                     FAIL, "--"))
     return rows
@@ -481,7 +501,7 @@ def main() -> None:
                 for r in rows]
     compact += ["\\bottomrule", "\\end{tabular}"]
     (generated / "tab_score_compact.tex").write_text("\n".join(compact) + "\n", encoding="utf-8")
-    per = 6  # slides: verdict, question and result only, 6 rows per slide
+    per = 7  # slides: verdict, question and result only, 7 rows per table (two tables per slide)
     for suffix, start in zip("abcd", range(0, len(rows), per)):
         part = rows[start:start + per]
         lines = ["\\begin{tabular}{@{}cL{0.38\\textwidth}L{0.43\\textwidth}l@{}}", "\\toprule",

@@ -7,7 +7,7 @@
 \usetikzlibrary{positioning,arrows.meta}
 \usepackage{array,amssymb}
 \newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
-\tikzset{box/.style={draw, rounded corners, fill=#1!12, minimum width=28mm, minimum height=9mm, align=center}}
+\tikzset{box/.style={draw, rounded corners, fill=#1!12, minimum width=24mm, minimum height=8mm, align=center, font=\small}}
 \usetheme{default}
 \usecolortheme{seahorse}
 \setbeamertemplate{navigation symbols}{}
@@ -18,12 +18,13 @@
 \setbeamercolor{structure}{fg=ares}
 
 \InputIfFileExists{generated/numbers.tex}{}{}
+\InputIfFileExists{generated/numbers_pixel.tex}{}{}
 \newcommand{\val}[1]{\ifcsname #1\endcsname\csname #1\endcsname\else\textbf{\textcolor{red}{??}}\fi}
 \newcommand{\inputgen}[1]{\IfFileExists{generated/#1}{\input{generated/#1}}{\textbf{\textcolor{red}{[\detokenize{#1} pendiente]}}}}
 \newcommand{\figgen}[2]{\IfFileExists{figs/#1}{\includegraphics[width=#2]{figs/#1}}{\fbox{\parbox{#2}{\centering\textcolor{red}{[figura \detokenize{#1} pendiente]}}}}}
 
 \title{ARES-U}
-\subtitle{Evolución generacional de un agente neuronal que transfiere patrones entre cinco generaciones de Pokémon}
+\subtitle{Un agente que transfiere lo aprendido de un Pokémon al siguiente,\\ medido en 8 juegos y 5 generaciones}
 \author{Cristóbal Moraga --- Rol 202130008-2}
 \institute{IPD434 Seminario de Soft Computing --- UTFSM}
 \date{Diciembre 2026}
@@ -32,271 +33,246 @@
 
 \begin{frame}
 \titlepage
-\centering\small Código: \url{github.com/crismoraga/ARES-PKMN} (rama \texttt{ipd434})
+\centering\small Código y datos: \url{github.com/crismoraga/ARES-PKMN} (rama \texttt{ipd434})
 \end{frame}
 
-\begin{frame}{El problema y la práctica actual}
+% ------------------------------------------------------------------ problema
+\begin{frame}{El problema: los agentes se especializan}
 \begin{columns}[T]
 \column{0.55\textwidth}
 \begin{itemize}
-\item \textbf{RL} (PPO sobre \emph{Red}): un solo juego, recompensas y scripts específicos.
-\item \textbf{LLM + harness} (Gemini, Claude): terminan juegos con RAM a texto y \emph{pathfinders}. \textbf{No aprenden} entre corridas.
-\item \textbf{Bots de combate}: una generación, un formato.
+\item \textbf{RL} (PPO en \emph{Red}): un juego, recompensas y scripts a medida.
+\item \textbf{LLM + harness} (Gemini, Claude): RAM a texto y \emph{pathfinders}; no aprenden entre partidas.
 \item En 72 trabajos revisados, \textbf{nadie entrena en un juego y evalúa en otro}.
 \end{itemize}
+\vspace{0.2cm}
+\textbf{Pokémon es el banco ideal para medir transferencia}: la mecánica se conserva (menús, cuadrícula, tipos, combates), el contenido cambia (mapas, especies, historia, consola).
 \column{0.42\textwidth}
-\begin{block}{Propuesta}
-Un solo agente que \textbf{reconoce los patrones comunes} de la saga y \textbf{evoluciona} de generación en generación: propuestas que compiten, se fusionan y engendran la siguiente generación.
+\begin{block}{Pregunta}
+¿Un agente que aprende jugando un Pokémon llega mejor preparado a uno que \textbf{nunca vio}, como una persona que ya jugó la saga?
+\end{block}
+\begin{block}{Regla del proyecto}
+El agente solo ve la pantalla y oprime botones. La RAM la lee un \textbf{árbitro} que puntúa y el agente nunca ve.
 \end{block}
 \end{columns}
 \end{frame}
 
-\begin{frame}{Vicios del estado del arte (17 + 6 propios catalogados)}
-\small
-\begin{tabular}{p{0.30\textwidth}p{0.58\textwidth}}
-\toprule
-Vicio & Evidencia \\
-\midrule
-Harness / RAM privilegiada & minimapas, \emph{pathfinders}, RAM a texto (Gemini, Claude) \\
-``Sin scripts'' que sí los usa & Jev: lee RAM, A*, hitos a mano, recarga checkpoints (su README) \\
-Scripts y trampas & dinero infinito, HMs automáticos (PokeRL ``beat Red'') \\
-Cero generalización & todo en un ROM; modelos por tramo \\
-N=1, métricas incomparables & horas vs pasos vs turnos; sin semillas \\
-\midrule
-\textbf{ARES-PKMN (antes)} & solo RAM Gen 3, 101 hitos a mano, red con peso $0.05$ \\
-\bottomrule
-\end{tabular}
-\end{frame}
-
-\begin{frame}{Patrones que persisten, dificultad que crece}
-\small
-\begin{tabular}{llp{0.62\textwidth}}
-\toprule
-Gen & Juego (consola) & Se mantiene / se agrega \\
-\midrule
-1 & Rojo (GB) & cuadrícula, menús, tabla de tipos, gimnasios \\
-2 & Cristal (GBC) & + color, reloj día/noche, nuevos tipos \\
-3 & Esmeralda (GBA) & + habilidades, combates dobles, mapas más grandes \\
-4 & Platino (NDS) & + división física/especial, pantalla táctil, dos pantallas \\
-5 & Negro (NDS) & + perspectiva 3D, cámara dinámica \\
-\bottomrule
-\end{tabular}
-
-\vspace{0.3cm}
-Pregunta: \textbf{¿puede una red aprender lo que se mantiene, adaptarse a lo que se agrega y mejorar de generación en generación?}
-\end{frame}
-
-\begin{frame}{Un agente, ocho juegos, cuatro consolas}
+\begin{frame}{Ocho juegos, cuatro consolas, cinco generaciones}
 \begin{columns}[T]
 \column{0.5\textwidth}
 \figgen{e3_montage.png}{\textwidth}
 \column{0.48\textwidth}
-\small
-\begin{itemize}
-\item mGBA multinúcleo (GB/GBC/GBA) y DeSmuME (NDS).
-\item Misma red: píxeles $84\times84$, 9 botones, sin táctil.
-\item RAM \textbf{solo para medir}; adaptadores descubiertos caminando.
-\item Métrica universal (pantallas únicas) validada: $\rho=\val{EthreeRho}$ con celdas RAM.
-\end{itemize}
-\end{columns}
-\end{frame}
-
-\begin{frame}{El ciclo generacional: proponer, combatir, fusionar, heredar}
-\begin{columns}[T]
-\column{0.46\textwidth}
-\centering
-\begin{tikzpicture}[node distance=7mm and 9mm, every node/.style={font=\small}, >=Stealth]
-\node[box=red] (p) {\textbf{Proponer}\\$K$ hijos mutados};
-\node[box=orange, right=of p] (c) {\textbf{Combatir}\\torneo / duelos};
-\node[box=green!60!black, below=of c] (f) {\textbf{Fusionar}\\destilación / sopa};
-\node[box=blue, below=of p] (h) {\textbf{Heredar}\\padre de G$_{g+1}$};
-\draw[->, thick] (p) -- (c); \draw[->, thick] (c) -- (f); \draw[->, thick] (f) -- (h); \draw[->, thick] (h) -- (p);
-\end{tikzpicture}
-\column{0.52\textwidth}
-\small
-\begin{itemize}
-\item \textbf{Proponer}: 4 hijos del padre; élite + mutaciones de hiperparámetros \emph{(evolutiva)}.
-\item \textbf{Combatir}: todos contra todos en el Stadium, rating Elo; rivales congelados en la liga \emph{(adversarial)}.
-\item \textbf{Fusionar}: mismo padre $\Rightarrow$ sopa de pesos; distinto origen $\Rightarrow$ destilación del top-3 \emph{(transferencia)}.
-\item \textbf{Heredar}: la propuesta única engendra la generación siguiente.
-\item Solo validación para elegir; el test nunca se mira.
-\end{itemize}
-\end{columns}
-\end{frame}
-
-\begin{frame}{IPD434 en un solo sistema}
-\small\centering
-\begin{tabular}{p{0.38\textwidth}p{0.52\textwidth}}
+\scriptsize
+\begin{tabular}{@{}lll@{}}
 \toprule
-Unidad & Componente de ARES-U \\
+Gen & Juego & Agrega \\
 \midrule
-RL: MDP, DQN, PPO (05-1) & agentes de combate y exploración; DQN de línea base \\
-Transformers y transferencia (05-2) & Transformer de entidades; ajuste fino entre juegos \\
-AE / adversarial (05-3) & encoder AE; \emph{self-play} y liga de rivales \\
-CNN avanzadas (05-4) & encoder convolucional transferido entre consolas \\
-Computación evolutiva (03, 05) & torneo, mutación, elitismo, fusión de la población \\
+1 & Rojo (GB) & cuadrícula, tipos \\
+2 & Cristal (GBC) & color, reloj \\
+3 & R.~Fuego, Esmeralda (GBA) & habilidades \\
+4 & Platino, HeartGold (DS) & dos pantallas, táctil \\
+5 & Negro, Negro 2 (DS) & 3D, cámara \\
+\bottomrule
+\end{tabular}
+\vspace{0.2cm}
+
+Emuladores deterministas con reloj fijado: cada corrida se \textbf{reproduce bit a bit} desde su registro de botones.
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------ técnica
+\begin{frame}{La técnica: tres componentes de soft computing}
+\small
+\begin{columns}[T]
+\column{0.33\textwidth}
+\begin{block}{Interfaz y mundo (E7)}
+Agente solo-píxeles: visión agnóstica al juego + bandido UCB por contexto + \textbf{base de conocimiento} transferible (qué hace cada botón, cómo se ve cada pantalla).
+\end{block}
+\column{0.33\textwidth}
+\begin{block}{Combate (E1)}
+\textbf{Transformer} de entidades sin IDs de especie: aprende reglas (tipos, estadísticas) que valen en especies nunca vistas. PPO + \emph{self-play}.
+\end{block}
+\column{0.33\textwidth}
+\begin{block}{Evolución (E3--E5)}
+CNN+PPO de píxeles con \textbf{currículo} entre consolas; \textbf{población} que compite (torneo), se fusiona (sopa/destilación) y hereda.
+\end{block}
+\end{columns}
+\vspace{0.3cm}
+\centering
+\begin{tabular}{p{0.42\textwidth}p{0.48\textwidth}}
+\toprule
+IPD434 & Dónde \\
+\midrule
+RL (MDP, DQN, PPO) & agentes de combate y exploración; DQN de línea base \\
+Transformers, transferencia & E1; currículo E4; base de conocimiento E7 \\
+CNN, autoencoders, adversarial & encoder de píxeles; liga de rivales \\
+Computación evolutiva & torneo, mutación, elitismo, fusión (E5) \\
 \bottomrule
 \end{tabular}
 \end{frame}
 
-\begin{frame}{¿Cómo se mide? ¿Cómo se sabe si está bien?}
+\begin{frame}{Agente solo-píxeles: cómo aprende y qué transfiere}
+\centering
+\resizebox{\textwidth}{!}{\begin{tikzpicture}[node distance=6mm and 6mm, >=Stealth]
+\node[box=gray] (s) {Pantalla\\(RGB nativo)};
+\node[box=blue, right=of s] (v) {Visión genérica\\cámara, texto, menús,\\barras de PS};
+\node[box=orange, right=of v] (c) {Contexto\\mundo / texto /\\menú / combate};
+\node[box=red, right=of c] (u) {UCB por contexto\\(prior acotado)};
+\node[box=gray, right=of u] (b) {Botón};
+\node[box=green!60!black, below=of u] (kb) {Base de conocimiento\\consecuencias, valores,\\casilla, prototipos};
+\node[box=purple, below=of b, xshift=-2mm] (r) {Árbitro (RAM)\\solo puntúa};
+\draw[->] (s) -- (v); \draw[->] (v) -- (c); \draw[->] (c) -- (u); \draw[->] (u) -- (b);
+\draw[<->] (u) -- (kb);
+\draw[->, dashed] (b) -- (r);
+\end{tikzpicture}}
+\vspace{0.3cm}
+\small
+\begin{itemize}
+\item Recompensa propia del agente: novedad visual y, en combate, \textbf{bajar la barra de PS rival} (vista en píxeles).
+\item Al pasar a otro juego, lo aprendido entra como \textbf{prior acotado} ($\le6$ ensayos si es la misma consola, $\le2$ si no): guía sin ahogar lo nuevo.
+\end{itemize}
+\end{frame}
+
+% ------------------------------------------------------------------ protocolo
+\begin{frame}{Protocolo: comparativa justa y declarada antes de correr}
 \small
 \begin{columns}[T]
 \column{0.5\textwidth}
-\textbf{Combate}
+\textbf{Mismo punto de partida, semilla, presupuesto, ritmo de botones y árbitro} para todas las técnicas.
 \begin{itemize}
-\item Puntaje $=$ (victorias $+$ empates/2) / combates, frente a Greedy.
-\item Combates de \textbf{test} nunca usados para elegir nada.
-\item \emph{Está bien} si gana a la referencia con $p_{\mathrm{Holm}}<0.05$ (test pareado: mismos equipos y semillas).
-\end{itemize}
-\textbf{Exploración}
-\begin{itemize}
-\item Pantallas únicas por episodio $\to$ normalizado: \textbf{0 = azar, 1 = práctica actual}.
-\item \emph{Está bien} si el IC95\% queda $>0$ al llegar (arranque) y $>1$ tras entrenar.
+\item \textbf{Líneas base}: azar, heurística \emph{siempre A}, PPO (CNN entrenada en 5 juegos), el mismo agente \emph{sin} conocimiento.
+\item \textbf{Tareas}: T1 encendido $\to$ mundo; T2 explorar; \textbf{T3 combatir desde puntos de control} (primer Pokémon ya en el equipo).
+\item \textbf{Prueba no vista}: la forma de transferir se eligió solo con GB/GBA y semillas 0--4; DS y semillas 5--9 quedan de prueba.
 \end{itemize}
 \column{0.47\textwidth}
-\begin{block}{La medición también se mide}
-\begin{itemize}
-\item Métrica vs.\ RAM: $\rho=\val{EthreeRho}$.
-\item Selección: correlación validación--test.
-\item Hallazgos: \textbf{se repiten en datos nuevos}.
-\item Lugares: ids de mapa en RAM que el agente nunca ve.
-\end{itemize}
+\begin{block}{Estadística}
+Pares juego$\times$semilla, Wilcoxon / signos, Holm; fallo = presupuesto$+1$; 5--10 semillas; Elo por duelos.
 \end{block}
-Criterios fijados en el código \textbf{antes} de correr (commits \texttt{53d61ec}, \texttt{392d951}, \texttt{3e6e549}, \texttt{3fca0a4}).
+\begin{block}{Hipótesis (commits previos)}
+H1--H4 combate (E1) $\cdot$ H5 la cadena acelera T1 $\cdot$ H6 también en DS $\cdot$ H7 fusión $\cdot$ H8 explora más $\cdot$ H9 segunda vuelta mejor $\cdot$ T3 primarias fijadas.
+\end{block}
 \end{columns}
 \end{frame}
 
+% ------------------------------------------------------------------ resultados
+\begin{frame}{Resultado 1 --- Combate: reglas que valen en otra generación}
+\centering
+\figgen{progress.png}{\textwidth}
+\small
+Transformer entrenado solo con especies de Gen 1 vence a Greedy en Gen 3 nunca vista (H1, $p_{\mathrm{Holm}}=\val{EoneHOneGenThreeP}$) y supera al DQN del curso (H3). Ataca inmunidades mucho menos que el azar y el DQN. (c): la base de conocimiento acelera en ambas vueltas, pero la segunda no supera a la primera.
+\end{frame}
+
+\begin{frame}{Resultado 2 --- Interfaz: lo aprendido acelera el juego siguiente}
+\begin{columns}[T]
+\column{0.56\textwidth}
+\figgen{pixel_transfer.png}{\textwidth}
+\column{0.42\textwidth}
+\footnotesize\resizebox{\linewidth}{!}{\inputgen{tab_pixel.tex}}
+
+\vspace{0.2cm}\small
+\begin{itemize}
+\item Cadena Rojo$\to\dots\to$Negro 2: \textbf{razón \val{PxChainRatio}}, $p=\val{PxChainP}$.
+\item En DS nunca usados para diseñar: $p=\val{PxChainDsP}$.
+\item Ingenua (peso completo): \textbf{peor} (\val{PxXoneLooWorse}/\val{PxXoneLooN}).
+\end{itemize}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Resultado 3 --- Combate en el cartucho desde puntos de control (T3)}
+\begin{columns}[T]
+\column{0.58\textwidth}
+\footnotesize\resizebox{\linewidth}{!}{\inputgen{tab_t3.tex}}
+
+\vspace{0.2cm}\small
+CP-B: combate contra entrenador o rival (Rojo, Cristal, R.~Fuego, Negro), no se puede huir. CP-A: combate salvaje y juego libre (Rojo, Cristal, R.~Fuego, Esmeralda, Platino). 10 semillas por punto.
+\column{0.4\textwidth}
+\small
+\begin{block}{Lectura}
+\input{generated/t3_reading.tex}
+\end{block}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Demostración}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\figgen{demo_tour.png}{\textwidth}
+\scriptsize Gira por la saga: mismo agente, misma semilla; izquierda sin conocimiento, derecha con lo aprendido en los juegos anteriores.
+\column{0.48\textwidth}
+\small
+\begin{itemize}
+\item \texttt{artifacts/pixel/tour/tour.mp4}: Rojo $\to$ Negro 2 (x50).
+\item \texttt{artifacts/pixel/t3/battles.mp4}: 4 técnicas combatiendo desde el mismo punto de control.
+\item En vivo: \texttt{DEMO\_PIXEL.bat} (carrera con árbitro). El resultado en vivo coincide fotograma a fotograma con el experimento registrado.
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------ análisis
 \begin{frame}{Tablero de veredictos (1/4)}
-\centering\footnotesize\renewcommand{\arraystretch}{1.1}
+\centering\scriptsize\renewcommand{\arraystretch}{1.1}
 \inputgen{tab_score_a.tex}
 \end{frame}
 
 \begin{frame}{Tablero de veredictos (2/4)}
-\centering\footnotesize\renewcommand{\arraystretch}{1.1}
+\centering\scriptsize\renewcommand{\arraystretch}{1.1}
 \inputgen{tab_score_b.tex}
 \end{frame}
 
 \begin{frame}{Tablero de veredictos (3/4)}
-\centering\footnotesize\renewcommand{\arraystretch}{1.1}
+\centering\scriptsize\renewcommand{\arraystretch}{1.1}
 \inputgen{tab_score_c.tex}
 \end{frame}
 
 \begin{frame}{Tablero de veredictos (4/4)}
-\centering\footnotesize\renewcommand{\arraystretch}{1.1}
+\centering\scriptsize\renewcommand{\arraystretch}{1.1}
 \inputgen{tab_score_d.tex}
 \end{frame}
 
-\begin{frame}{E1: patrones de combate entre generaciones}
-\begin{columns}[T]
-\column{0.45\textwidth}
-\small
-\begin{itemize}
-\item Tokens de atributos, \textbf{sin IDs} de especie ni movimiento.
-\item Transformer pre-norm, atención de puntero sobre acciones legales.
-\item Entrena con Gen 1; evalúa en Gen 2/3 \textbf{nunca vistas}.
-\item 5 semillas; tests pareados; hipótesis pre-registradas.
-\item Supera a Greedy en Gen 3: \textbf{\val{EonePpoGreedyGenThree}} (H1, $p_{\mathrm{Holm}}=\val{EoneHOneGenThreeP}$).
-\end{itemize}
-\column{0.53\textwidth}
-\scriptsize\inputgen{tab_hyp.tex}
-\end{columns}
-\end{frame}
-
-\begin{frame}{E3: lo aprendido en GBA sirve en GB, GBC y NDS}
-\centering\scriptsize
-\inputgen{tab_e3.tex}
-
-\vspace{0.2cm}\small
-Zero-shot $>$ azar en \textbf{\val{EthreeZeroShotWins}/\val{EthreeGames}} juegos nuevos. Heredar solo el encoder $\approx$ desde cero: \textbf{se transfiere conducta}, no solo percepción.
-\end{frame}
-
-\begin{frame}{E4 + E5: el agente evoluciona de Gen 1 a Gen 5}
-\centering
-\figgen{e4_curriculum.pdf}{0.98\textwidth}
-
-\small Arranque $>0$ en cada juego nuevo (IC95\% $>0$ en 3/3). Tras entrenar supera a la práctica actual con IC95\% $>1$ en Esmeralda y Platino, no en Cristal. Costo: olvido de juegos previos (Rojo \val{EfourFinetuneRojoFinal} al final).
-\end{frame}
-
-\begin{frame}{E5-combate: las propuestas pelean, se fusionan y heredan}
-\centering
-\figgen{e5_battle.pdf}{0.98\textwidth}
-
-\small G0: 10 propuestas de E1 (PPO y BC$\to$PPO) $\to$ torneo $\to$ destilación. G1/G2: 4 hijos en Gen 2 / Gen 3 $\to$ torneo $\to$ sopa.
-\end{frame}
-
-\begin{frame}{E5-combate: lo que la medición confirmó y lo que rechazó}
-\small
-\begin{itemize}
-\item \textbf{Se adapta a cada generación y no olvida Gen 1}: Gen 2 \val{EfivebUZeroGenTwo} $\to$ \val{EfivebUOneGenTwo} $\to$ \val{EfivebUTwoGenTwo}.
-\item v1: la mejora en Gen 1 (C6, $p_{\mathrm{Holm}}=\val{EfivebCSixP}$) \textbf{no se replicó} en 2000 combates nuevos.
-\item Diagnóstico con sus propios datos: torneo de 200 combates por par $\Rightarrow$ error $\pm0.035$; las propuestas difieren $<0.015$ $\Rightarrow$ \textbf{se elegía al azar}.
-\item v2 (corrige): nichos, $10^4$ combates pareados, fusión pareada. Resultado: los hijos difieren $\pm0.005$ (error $0.003$) $\Rightarrow$ \textbf{no hay diferencias reales que seleccionar}.
-\item Conclusión: la población aporta solo con diversidad real (escuelas distintas + alineación de permutaciones), no con mutaciones de un mismo padre.
-\end{itemize}
-\end{frame}
-
-\begin{frame}{E6: de pantallas a lugares (sin leer la RAM)}
+\begin{frame}{Análisis crítico: qué se transfiere y qué no}
 \small
 \begin{columns}[T]
-\column{0.52\textwidth}
+\column{0.5\textwidth}
+\textbf{Se sostiene}
 \begin{itemize}
-\item Vicio detectado por el tablero: el agente ve \textbf{más pantallas} pero \textbf{no más lugares} (mapas en RAM).
-\item Patrón común a toda la saga: al cambiar de lugar la pantalla \textbf{funde a negro o blanco}.
-\item Bono de \emph{novedad de lugar}: fundido $\to$ escena nueva en el episodio. Solo píxeles.
-\item Detector validado contra la RAM: detecta el 100\% de los mapas nuevos en Rojo, Cristal y Esmeralda.
+\item Reglas de combate sobre atributos (E1) en especies nuevas.
+\item Semántica de la interfaz (qué hace cada botón) entre consolas, también en DS no vistos.
+\item Una CNN de GBA explora mejor que el azar en GB/GBC/DS; con currículo supera a partir de cero en Esmeralda y Platino.
 \end{itemize}
-\column{0.45\textwidth}
-\begin{block}{Criterio (fijado antes)}
-Más mapas distintos que desde cero, IC95\% $>0$ en $\geq2$ de 3 juegos, sin perder más del 10\% de pantallas.
-\end{block}
-\textbf{Resultado: no se cumple} (0/3).
+\column{0.47\textwidth}
+\textbf{Se refuta (y se explica)}
 \begin{itemize}
-\item Coef.\ 1: la señal era ${\sim}1\%$ de la recompensa $\Rightarrow$ sin efecto.
-\item Coef.\ 50: \textbf{\emph{reward hacking}} medido: START+A de 3\% a 39\% (Esmeralda); abre menús, que también funden.
-\item El tablero lo detectó solo.
+\item Transferencia ingenua: \textbf{empeora} (ahoga lo nuevo).
+\item Conducta en el mundo: lo heredado \textbf{reduce} la exploración ($p=\val{PxTtwoP}$); sale solo combinando consecuencias y valores.
+\item Segunda vuelta no supera a la primera: el tope del prior limita.
+\item Población evolutiva = linaje único con igual cómputo; señal de lugar explotada (\emph{reward hacking}).
 \end{itemize}
 \end{columns}
 \end{frame}
 
-\begin{frame}{Agente solo-píxeles: una base de conocimiento que pasa de juego en juego}
+\begin{frame}{Limitaciones y extensiones}
 \small
-\begin{columns}[T]
-\column{0.44\textwidth}
 \begin{itemize}
-\item Entra la pantalla, salen botones. La RAM solo la lee un \textbf{árbitro} que puntúa.
-\item Aprende por consecuencia qué hace cada botón y cómo se ven texto, menús y combate; lo guarda en una \textbf{base de conocimiento} agnóstica al juego.
-\item Peso completo: \textbf{peor} (34/40 más lento). Corrección: \emph{prior acotado}.
-\item Elegido con GB/GBA, semillas 0--4; DS y semillas 5--9 son prueba.
+\item \textbf{No termina juegos ni llega a gimnasios por sí solo}; T3 se mide desde puntos de control guardados.
+\item El Transformer de combate (E1) corre en simulador: falta leer el estado del combate desde la pantalla para usarlo en el cartucho.
+\item Platino sigue sin resolverse en T1 (menú de ayuda del tutorial).
+\item 5--10 semillas; presupuesto DS corto (${\sim}150$ cuadros/s).
 \end{itemize}
-\column{0.54\textwidth}
-\footnotesize\resizebox{\linewidth}{!}{\inputgen{tab_pixel.tex}}
-
-\vspace{0.2cm}\scriptsize
-T1: encendido $\to$ primer paso en el mundo; fotogramas vs.\ KB vacía, pares juego$\times$semilla, Wilcoxon. T2: casillas distintas. Reproducible desde el registro de botones. Platino sin resolver.
-\end{columns}
-\end{frame}
-
-\begin{frame}{Análisis crítico y limitaciones}
+\textbf{Siguientes pasos}
 \begin{itemize}
-\item \textbf{Explorar no es avanzar en la historia}: nada de esto equivale a terminar un juego, y no se afirma.
-\item E1/E5-combate cambian especies, no la mecánica de Gen 4+; combates en simulador.
-\item 3 semillas en E3--E5; presupuesto NDS corto (DeSmuME ${\sim}150$ cuadros/s).
-\item Inicio de Platino con una elección manual en el tutorial (documentada).
-\item Con el mismo cómputo la población no rinde más: los hijos de un padre no difieren lo suficiente.
-\item Más pantallas no es más lugares; la señal de lugar por fundido fue explotada.
+\item Prior con confianza creciente cuando varios juegos coinciden (en vez de tope fijo).
+\item Percepción del combate desde píxeles $\to$ Transformer de E1 en el cartucho.
+\item Fusión entre escuelas distintas con alineación de permutaciones.
 \end{itemize}
 \end{frame}
 
-\begin{frame}{Conclusiones y trabajo futuro}
+\begin{frame}{Conclusiones}
 \begin{itemize}
-\item La saga comparte patrones que una red aprende y reutiliza: en combate (atributos) y en exploración (conducta).
-\item El mismo agente corre en \textbf{8 juegos de 5 generaciones}; en 2 de 3 juegos medidos supera a la práctica actual de entrenar cada juego desde cero.
-\item \textbf{Tablero de veredictos}: cada afirmación con criterio previo, IC y replicación; también rechaza (población, replicación, \emph{reward hacking}).
-\item El ciclo \textbf{proponer--combatir--fusionar--heredar} hace visible la evolución y une transferencia, aprendizaje adversarial y computación evolutiva.
-\item \textbf{Siguiente}: repaso contra el olvido, fusión entre escuelas con alineación de permutaciones, subobjetivos de historia, combate en el cartucho.
+\item Un mismo agente corre en \textbf{8 juegos de 5 generaciones} viendo solo la pantalla, y lo aprendido en unos \textbf{acelera} los que nunca vio.
+\item Lo que pasa es lo \textbf{común a la saga} (interfaz, reglas de tipos); lo propio de cada juego (qué hacer en el mundo) no, y forzarlo daña: la transferencia debe ser factorizada.
+\item Cada afirmación tiene criterio previo, línea base, prueba no vista y reproducción bit a bit; el tablero también \textbf{rechaza}.
 \end{itemize}
-\vspace{0.3cm}
+\vspace{0.4cm}
 \centering\large ¿Preguntas?
 \end{frame}
 

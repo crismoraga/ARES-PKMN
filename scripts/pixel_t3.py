@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import math
 import subprocess
 import sys
@@ -58,7 +59,8 @@ ORDER = tuple(CHECKPOINTS)
 BUDGET = {"gb": 24_000, "gbc": 24_000, "gba": 24_000, "nds": 16_000}
 AGENTS = ("random", "mash_a", "ppo", "empty", "chain")
 PPO_POLICY = ROOT / "artifacts" / "ares_u" / "e4" / "finetune" / "seed{k}" / "stage4_negro" / "final.pt"
-OUT = ROOT / "artifacts" / "pixel" / "t3"
+OUT = ROOT / "artifacts" / "pixel" / os.environ.get("ARES_T3_TAG", "t3")  # t3 = agent 0.4, t3v05 = 0.5
+GOAL_ONLY = os.environ.get("ARES_T3_TAG", "t3") != "t3"  # 0.5: damage-only reward inside battles
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 NATIVE_GBA = ("firered", "emerald")  # their checkpoints were made with the single-console mGBA shim
 
@@ -198,7 +200,8 @@ def cmd_episode(args: argparse.Namespace) -> int:
         elif args.agent == "ppo":
             agent = PPOAgent(args.seed)
         else:
-            agent = PixelAgent(kb, env.console, args.seed, learn=True, transfer="bounded", hp_reward=1.0)
+            agent = PixelAgent(kb, env.console, args.seed, learn=True, transfer="bounded", hp_reward=1.0,
+                               battle_goal_only=GOAL_ONLY)
         ref = referee_for(CHECKPOINTS[args.game][0])
         budget = BUDGET[env.console]
         first = ref.snapshot(referee_handle(env))
@@ -345,6 +348,8 @@ def primary(r: dict[str, Any]) -> float:
 def cmd_report(args: argparse.Namespace) -> int:
     from scipy.stats import binomtest, wilcoxon
 
+    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+
     data = {a: load(a) for a in AGENTS}
     names = {"random": "azar", "mash_a": "siempre A", "ppo": "PPO (E4)", "empty": "agente sin KB",
              "chain": "agente con KB previa"}
@@ -413,6 +418,38 @@ def cmd_report(args: argparse.Namespace) -> int:
                   f"coincide en {agree}/{len(gauge)} combates decididos."]
         summary["gauge_agreement"] = [agree, len(gauge)]
     (OUT / "report.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    # LaTeX summary for the report and the slides (one row per technique)
+    tex = ["\\begin{tabular}{@{}lccccc@{}}", "\\toprule",
+           "Técnica & CP-B ganados & s hasta ganar & CP-A superados & capturas & Elo \\\\", "\\midrule"]
+    for a in AGENTS:
+        if a not in elo:
+            continue
+        bw = sum(v[a]["won"] for v in summary["cp_b"].values() if a in v)
+        bn = sum(v[a]["n"] for v in summary["cp_b"].values() if a in v)
+        ts = [r["cp_end_at"] / 60.0 for (c, _), r in data[a].items()
+              if c.endswith("_B") and r["cp_outcome"] == "won" and r["cp_end_at"]]
+        ar = [r for (c, _), r in data[a].items() if c.endswith("_A")]
+        tex.append(f"{names[a]} & {bw}/{bn} & {np.median(ts):.0f} & {np.mean([r['survived'] for r in ar]):.2f} & "
+                   f"{np.mean([r['captures'] for r in ar]):.2f} & {elo[a]:.0f} \\\\" if ts and ar else
+                   f"{names[a]} & {bw}/{bn} & -- & -- & -- & {elo[a]:.0f} \\\\")
+    tex += ["\\bottomrule", "\\end{tabular}"]
+    gen = ROOT / "informe" / "generated"
+    gen.mkdir(parents=True, exist_ok=True)
+    (gen / "tab_t3.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")
+
+    def cmp_text(key: str, label: str) -> str:
+        c = summary.get(key)
+        if not c:
+            return f"{label}: pendiente"
+        return f"{label}: mejor en {c['better']}, peor en {c['worse']} de {c['n']} ($p={c['p']:.2g}$)"
+
+    rank = " $>$ ".join(names[a] for a, _ in sorted(elo.items(), key=lambda t: -t[1]))
+    reading = ["\\begin{itemize}",
+               f"\\item {cmp_text('empty|chain', 'Con KB previa vs sin ella')}.",
+               f"\\item {cmp_text('ppo|empty', 'Nuestro agente vs PPO')}.",
+               f"\\item {cmp_text('mash_a|empty', 'Nuestro agente vs siempre A')}.",
+               f"\\item Elo: {rank}.", "\\end{itemize}"]
+    (gen / "t3_reading.tex").write_text("\n".join(reading) + "\n", encoding="utf-8")
     text = "\n".join(lines) + "\n"
     (OUT / "report.md").write_text(text, encoding="utf-8")
     print(text)
