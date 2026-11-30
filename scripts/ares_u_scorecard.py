@@ -339,11 +339,15 @@ def pixel_kb_rows() -> list[dict[str, str]]:
     specs = (("chain", None, "¿La base de conocimiento acumulada juego a juego (Rojo$\\to\\dots\\to$Negro 2) acelera el siguiente? (solo píxeles)"),
              ("chain", ("platino", "heartgold", "negro", "negro2"),
               "¿Y en los juegos de DS, no usados para diseñar el agente?"),
-             ("loo", None, "¿Sirve fusionar lo aprendido en los otros 7 juegos por separado?"))
-    for cond, games, question in specs:
+             ("loo", None, "¿Sirve fusionar lo aprendido en los otros 7 juegos por separado?"),
+             ("lap2", None, "¿Una segunda vuelta por la saga, con todo lo aprendido, sigue siendo mejor que partir vacío?"),
+             ("lap2|chain", None, "¿La segunda vuelta mejora sobre la primera (más experiencia, mejor)?"))
+    for spec, games, question in specs:
+        cond, _, base_cond = spec.partition("|")
+        base = px.load("x2", base_cond) if base_cond and (folder / base_cond).exists() else empty
         treat = px.load("x2", cond) if (folder / cond).exists() else {}
-        logs = [math.log(px.censored(treat[k]) / px.censored(empty[k])) for k in treat
-                if k in empty and (games is None or k[0] in games)]
+        logs = [math.log(px.censored(treat[k]) / px.censored(base[k])) for k in treat
+                if k in base and (games is None or k[0] in games)]
         nz = [d for d in logs if d != 0.0]
         metric = "fotogramas desde el encendido hasta el primer paso en el mundo (T1), pareado juego$\\times$semilla"
         crit = "razón mediana $<1$, Wilcoxon $p<0.05$"
@@ -385,8 +389,79 @@ SYMBOL = {PASS: "\\textcolor{green!50!black}{$\\checkmark$}", FAIL: "\\textcolor
 MD = {PASS: "✔", FAIL: "✘", PARTIAL: "◐", PENDING: "…"}
 
 
+def pixel_numbers() -> dict[str, str]:
+    """LaTeX macros (``\\Px...``) for the pixel-only experiments, so the report never hand-types a number."""
+    import glob
+    import math
+
+    from scipy.stats import wilcoxon
+
+    from scripts import pixel_transfer as px
+
+    out: dict[str, str] = {}
+
+    def paired(name: str, logs: list[float], lower_is_better: bool) -> None:
+        nz = [d for d in logs if d != 0.0]
+        if len(nz) < 6:
+            return
+        better = sum(d < 0 for d in logs) if lower_is_better else sum(d > 0 for d in logs)
+        worse = sum(d > 0 for d in logs) if lower_is_better else sum(d < 0 for d in logs)
+        out[f"{name}N"] = str(len(logs))
+        out[f"{name}Better"] = str(better)
+        out[f"{name}Worse"] = str(worse)
+        out[f"{name}Ratio"] = f"{math.exp(sorted(logs)[len(logs) // 2]):.2f}"
+        out[f"{name}P"] = f"{float(wilcoxon(nz).pvalue):.2g}".replace("e-0", "\\times10^{-") + (
+            "}" if "e-0" in f"{float(wilcoxon(nz).pvalue):.2g}" else "")
+
+    def t1(tag: str, cond: str, keep: Callable[[tuple[str, int]], bool] = lambda k: True) -> list[float]:
+        base = ROOT / "artifacts" / "pixel" / "transfer" / tag
+        if not (base / cond).exists() or not (base / "empty").exists():
+            return []
+        e, t = px.load(tag, "empty"), px.load(tag, cond)
+        return [math.log(px.censored(t[k]) / px.censored(e[k])) for k in t if k in e and keep(k)]
+
+    nds = ("platino", "heartgold", "negro", "negro2")
+    paired("PxXoneLoo", t1("x1", "loo"), True)
+    paired("PxChain", t1("x2", "chain"), True)
+    paired("PxChainDs", t1("x2", "chain", lambda k: k[0] in nds), True)
+    paired("PxChainLate", t1("x2", "chain", lambda k: k[1] >= 5), True)
+    paired("PxLoo", t1("x2", "loo"), True)
+    paired("PxLapTwo", t1("x2", "lap2"), True)
+    lap1, lap2 = px.load("x2", "chain"), px.load("x2", "lap2")
+    paired("PxLapTwoVsOne", [math.log(px.censored(lap2[k]) / px.censored(lap1[k])) for k in lap2 if k in lap1], True)
+    t2dir = ROOT / "artifacts" / "pixel" / "transfer" / "t2x"
+    for cond, name in (("chain", "PxTtwo"), ("novalues", "PxTtwoNoVal"), ("onlyvalues", "PxTtwoOnlyVal")):
+        rep = load(t2dir / ("report.json" if cond == "chain" else f"report_{cond}.json"))
+        if rep:
+            m = rep["tiles"]
+            out.update({f"{name}N": str(m["pairs"]), f"{name}Better": str(m["better"]), f"{name}Worse": str(m["worse"]),
+                        f"{name}Ratio": f"{m['median_ratio']:.2f}", f"{name}P": f"{m['wilcoxon_p']:.2g}"})
+    # share of agent steps spent walking ("field" context) during T2, own KB vs chain KB, GB/GBA games
+    for cond, name in (("own", "PxFieldOwn"), ("chain", "PxFieldChain")):
+        field = total = 0
+        for path in glob.glob(str(t2dir / cond / "*_s*.json")):
+            if path.endswith("_kb.json") or path.endswith("_kb_in.json"):
+                continue
+            res = json.loads(Path(path).read_text(encoding="utf-8"))
+            if res["game"] in nds or res["game"] == "rojo":
+                continue
+            for ctx, counts in (res.get("outcome_counts") or {}).items():
+                n = sum(counts.values())
+                total += n
+                field += n if ctx == "field" else 0
+        if total:
+            out[name] = f"{100 * field / total:.0f}"
+    return out
+
+
 def main() -> None:
     rows = build()
+    macros = pixel_numbers()
+    generated_dir = ROOT / "informe" / "generated"
+    generated_dir.mkdir(parents=True, exist_ok=True)
+    (generated_dir / "numbers_pixel.tex").write_text(
+        "% Generated by scripts/ares_u_scorecard.py -- do not edit by hand.\n"
+        + "".join(f"\\newcommand{{\\{k}}}{{{v}}}\n" for k, v in sorted(macros.items())), encoding="utf-8")
     (ART / "scorecard.json").write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
     md = ["# Tablero de veredictos", "", "| | Pregunta | Métrica | Criterio | Resultado | Fuente |", "|---|---|---|---|---|---|"]
     md += [f"| {MD[r['verdict']]} | {r['question']} | {r['metric']} | {r['criterion']} | {r['result']} | {r['source']} |"
@@ -409,7 +484,7 @@ def main() -> None:
         lines += ["\\bottomrule", "\\end{tabular}"]
         (generated / f"tab_score_{suffix}.tex").write_text("\n".join(lines) + "\n", encoding="utf-8")
     labels = ("Cadena, 8 juegos (T1)", "Cadena, DS no vistos (T1)", "Fusión de los otros 7 (T1)",
-              "Cadena, exploración (T2)")
+              "Vuelta 2 vs vacía (T1)", "Vuelta 2 vs vuelta 1 (T1)", "Cadena, exploración (T2)")
     pixel = [r for r in rows if r["source"].startswith("P-")]
     lines = ["\\begin{tabular}{@{}clccc@{}}", "\\toprule",
              " & Condición & mejor / peor & razón & $p$ \\\\", "\\midrule"]

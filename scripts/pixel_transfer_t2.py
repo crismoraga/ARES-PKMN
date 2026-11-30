@@ -104,6 +104,40 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+ABLATIONS = {"novalues": {"buttons", "modes", "locomotion", "patterns"}, "onlyvalues": {"values"}}
+
+
+def cmd_ablate(args: argparse.Namespace) -> int:
+    """Re-run the chain T2 runs with the SAME input KB files, keeping only some KB sections (isolates what part of
+    the accumulated knowledge helps or hurts). The game's own T1 KB is always kept whole: only the part that came
+    from the previous games is ablated."""
+    jobs = []
+    for kb_in in sorted((OUT / args.tag / "chain").glob("*_kb_in.json")):
+        game, seed = kb_in.name[: -len("_kb_in.json")].rsplit("_s", 1)
+        own = KnowledgeBase.load(t1_paths(args.src, game, int(seed))[1])
+        for name in args.variants:
+            out = OUT / args.tag / name / f"{game}_s{seed}_kb_in.json"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            # chain kb_in = own.merge(prev); rebuild it as own.merge(prev minus the ablated sections)
+            prev = KnowledgeBase.load(OUT / args.tag / "chain" / f"{prev_game(game, int(seed), args.src)}_s{seed}_kb.json")
+            own.merge(prev.subset(ABLATIONS[name])).save(out)
+            jobs.append((name, game, int(seed), out))
+    print(f"{len(jobs)} ablation runs", flush=True)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for f in [pool.submit(run_one, args.src, args.tag, n, g, s, k) for n, g, s, k in jobs]:
+            f.result()
+    return 0
+
+
+def prev_game(game: str, seed: int, src: str) -> str:
+    """The game whose chain T2 KB was merged into ``game``'s chain input (the previous startable one)."""
+    i = CURRICULUM.index(game)
+    for g in reversed(CURRICULUM[:i]):
+        if startable(src, g, seed):
+            return g
+    raise ValueError(f"no previous game for {game} s{seed}")
+
+
 def load(tag: str, cond: str) -> dict[tuple[str, int], dict[str, Any]]:
     out: dict[tuple[str, int], dict[str, Any]] = {}
     for path in sorted((OUT / tag / cond).glob("*_s*.json")):
@@ -117,7 +151,7 @@ def load(tag: str, cond: str) -> dict[tuple[str, int], dict[str, Any]]:
 def cmd_report(args: argparse.Namespace) -> int:
     from scipy.stats import wilcoxon
 
-    own, chn = load(args.tag, "own"), load(args.tag, "chain")
+    own, chn = load(args.tag, "own"), load(args.tag, args.cond)
     games = [g for g in CURRICULUM[1:] if any(k[0] == g for k in chn)]
     lines = [f"# Transferencia pixel-only, tarea T2 exploración ({args.tag})", "",
              "Mismo estado inicial (fin de T1 vacía); propia = KB de T1 de este juego; cadena = esa KB + la KB de "
@@ -152,9 +186,10 @@ def cmd_report(args: argparse.Namespace) -> int:
                   f"{report[metric]['better']}, peor en {report[metric]['worse']}; razón mediana (x+1) {ratio:.2f}; "
                   f"Wilcoxon p={p:.3f}.", ""]
     folder = OUT / args.tag
-    (folder / "report.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+    suffix = "" if args.cond == "chain" else f"_{args.cond}"
+    (folder / f"report{suffix}.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     text = "\n".join(lines) + "\n"
-    (folder / "report.md").write_text(text, encoding="utf-8")
+    (folder / f"report{suffix}.md").write_text(text, encoding="utf-8")
     print(text)
     return 0
 
@@ -170,8 +205,14 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--workers", type=int, default=12)
     p = sub.add_parser("report")
     p.add_argument("--tag", required=True)
+    p.add_argument("--cond", default="chain", help="condition compared against 'own' (chain or an ablation)")
+    a = sub.add_parser("ablate")
+    a.add_argument("--src", default="x2")
+    a.add_argument("--tag", required=True)
+    a.add_argument("--variants", nargs="+", default=list(ABLATIONS))
+    a.add_argument("--workers", type=int, default=14)
     args = ap.parse_args(argv)
-    return cmd_run(args) if args.cmd == "run" else cmd_report(args)
+    return {"run": cmd_run, "report": cmd_report, "ablate": cmd_ablate}[args.cmd](args)
 
 
 if __name__ == "__main__":
