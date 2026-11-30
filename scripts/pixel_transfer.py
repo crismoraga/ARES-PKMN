@@ -92,6 +92,18 @@ def chain(tag: str, seed: int, games: list[str]) -> None:
             return
 
 
+def lap2(tag: str, seed: int, games: list[str]) -> None:
+    """Second lap of the curriculum: starts from the KB the first chain left after its last game."""
+    prev_kb = paths(tag, "chain", games[-1], seed)[1]
+    if not prev_kb.exists():
+        return
+    for game in games:
+        run_one(tag, "lap2", game, seed, prev_kb)
+        prev_kb = paths(tag, "lap2", game, seed)[1]
+        if not prev_kb.exists():
+            return
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     global TRANSFER
     TRANSFER = args.transfer
@@ -105,6 +117,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                           [(g, s) for s in args.seeds for g in games]))
         if "chain" in args.conditions:
             list(pool.map(lambda s: chain(args.tag, s, games), args.seeds))
+        if "lap2" in args.conditions:
+            list(pool.map(lambda s: lap2(args.tag, s, games), args.seeds))
     return 0
 
 
@@ -206,10 +220,13 @@ def cmd_report(args: argparse.Namespace) -> int:
     games = list(args.games)
     empty = load(args.tag, "empty")
     report: dict[str, Any] = {}
-    for cond in ("loo", "chain"):
+    for cond in ("loo", "chain", "lap2"):
         treat = load(args.tag, cond)
         if treat:
             report[cond] = compare(empty, treat, games)
+    lap1, lap2_res = load(args.tag, "chain"), load(args.tag, "lap2")
+    if lap1 and lap2_res:
+        report["lap2_vs_chain"] = compare(lap1, lap2_res, games)
     folder = run_dir(args.tag)
     (folder / "report.json").write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
     text = render(args.tag, report)
