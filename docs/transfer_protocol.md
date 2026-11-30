@@ -76,3 +76,29 @@ en otros juegos B "producía pantallas nuevas"; en la intro de Rojo Fuego B retr
   5 semillas; KB deja-uno-fuera): ingenua 1/20 más rápidos (razón 1,78); solo misma familia a peso completo
   9/20 (1,00); acotada 13/20 (0,89); acotada solo misma familia 7/20 (1,00). Se elige "acotada".
   Los juegos NDS no se usaron para elegir y funcionan como prueba no vista.
+
+### x2: experimento completo (agente 0.3, política acotada) — 10 semillas × 8 juegos
+Mismo presupuesto (GB/GBA 60.000, NDS 40.000 fotogramas). Wilcoxon pareado sobre log(fotogramas tratamiento /
+fotogramas vacía); fallo = presupuesto+1. Reporte completo: `artifacts/pixel/transfer/x2/report.md`.
+
+| condición | pares | más rápido | más lento | razón mediana | Wilcoxon p |
+|---|---|---|---|---|---|
+| deja-uno-fuera (KB de los otros 7, fusionada) | 80 | 39 | 31 | 1,00 | 0,49 |
+| cadena Rojo → … → Negro 2 (KB acumulada) | 70 | 41 | 20 | 0,88 | 0,004 |
+
+Subconjuntos de la cadena no usados para elegir la política:
+- Juegos NDS (prueba no vista): 21 más rápidos / 11 más lentos, razón 0,97, p=0,038; sin Platino 21/9, razón 0,84,
+  p=0,022. Éxitos con cadena vs vacía: Negro 10/10 vs 8/10, Negro 2 10/10 vs 7/10.
+- Semillas 5-9 (no usadas en desarrollo), todos los juegos: 20/9, razón 0,88, p=0,011.
+- Por juego, solo Negro se acerca a significancia tras Holm (9/10 más rápidos, p=0,007, Holm 0,051).
+
+Lectura honesta:
+- La KB acumulada en orden de currículo acelera T1 de forma pequeña pero consistente (~12% menos fotogramas),
+  también en juegos y semillas que no se usaron para diseñar el agente.
+- La KB "deja-uno-fuera" (fusión de siete juegos aprendidos por separado) no tiene efecto medible. La diferencia
+  con la cadena no está explicada todavía; hipótesis: en la cadena cada juego refina la KB que heredó (la evidencia
+  que contradice al prior se corrige en el camino), mientras que la fusión suma conteos de juegos independientes.
+- Platino sigue sin resolverse (2/10 vacía, 0/10 con transferencia): el agente entra en el menú de ayuda de Rowan
+  y no sale; la transferencia no lo arregla.
+- El efecto se mide solo en T1 (interfaz hasta el primer control en el mundo). No es evidencia de transferencia en
+  exploración, combate o progreso.
