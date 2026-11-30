@@ -167,19 +167,24 @@ Criterios fijados en el código \textbf{antes} de correr (commits \texttt{53d61e
 \end{columns}
 \end{frame}
 
-\begin{frame}{Tablero de veredictos (1/3)}
+\begin{frame}{Tablero de veredictos (1/4)}
 \centering\footnotesize\renewcommand{\arraystretch}{1.1}
 \inputgen{tab_score_a.tex}
 \end{frame}
 
-\begin{frame}{Tablero de veredictos (2/3)}
+\begin{frame}{Tablero de veredictos (2/4)}
 \centering\footnotesize\renewcommand{\arraystretch}{1.1}
 \inputgen{tab_score_b.tex}
 \end{frame}
 
-\begin{frame}{Tablero de veredictos (3/3)}
+\begin{frame}{Tablero de veredictos (3/4)}
 \centering\footnotesize\renewcommand{\arraystretch}{1.1}
 \inputgen{tab_score_c.tex}
+\end{frame}
+
+\begin{frame}{Tablero de veredictos (4/4)}
+\centering\footnotesize\renewcommand{\arraystretch}{1.1}
+\inputgen{tab_score_d.tex}
 \end{frame}
 
 \begin{frame}{E1: patrones de combate entre generaciones}
@@ -251,6 +256,24 @@ Más mapas distintos que desde cero, IC95\% $>0$ en $\geq2$ de 3 juegos, sin per
 \item Coef.\ 50: \textbf{\emph{reward hacking}} medido: START+A de 3\% a 39\% (Esmeralda); abre menús, que también funden.
 \item El tablero lo detectó solo.
 \end{itemize}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Agente solo-píxeles: una base de conocimiento que pasa de juego en juego}
+\small
+\begin{columns}[T]
+\column{0.44\textwidth}
+\begin{itemize}
+\item Entra la pantalla, salen botones. La RAM solo la lee un \textbf{árbitro} que puntúa.
+\item Aprende por consecuencia qué hace cada botón y cómo se ven texto, menús y combate; lo guarda en una \textbf{base de conocimiento} agnóstica al juego.
+\item Peso completo: \textbf{peor} (34/40 más lento). Corrección: \emph{prior acotado}.
+\item Elegido con GB/GBA, semillas 0--4; DS y semillas 5--9 son prueba.
+\end{itemize}
+\column{0.54\textwidth}
+\footnotesize\resizebox{\linewidth}{!}{\inputgen{tab_pixel.tex}}
+
+\vspace{0.2cm}\scriptsize
+T1: encendido $\to$ primer paso en el mundo; fotogramas vs.\ KB vacía, pares juego$\times$semilla, Wilcoxon. T2: casillas distintas. Reproducible desde el registro de botones. Platino sin resolver.
 \end{columns}
 \end{frame}
 

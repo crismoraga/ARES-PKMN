@@ -325,9 +325,56 @@ def place_novelty_rows() -> list[dict[str, str]]:
     return rows
 
 
+def pixel_kb_rows() -> list[dict[str, str]]:
+    """Pixel-only agent (screen in, buttons out; RAM only for the referee): KB transfer on T1 and T2."""
+    import math
+
+    from scipy.stats import wilcoxon
+
+    from scripts import pixel_transfer as px
+
+    rows = []
+    folder = ROOT / "artifacts" / "pixel" / "transfer" / "x2"
+    empty = px.load("x2", "empty") if (folder / "empty").exists() else {}
+    specs = (("chain", None, "¿La base de conocimiento acumulada juego a juego (Rojo$\\to\\dots\\to$Negro 2) acelera el siguiente? (solo píxeles)"),
+             ("chain", ("platino", "heartgold", "negro", "negro2"),
+              "¿Y en los juegos de DS, no usados para diseñar el agente?"),
+             ("loo", None, "¿Sirve fusionar lo aprendido en los otros 7 juegos por separado?"))
+    for cond, games, question in specs:
+        treat = px.load("x2", cond) if (folder / cond).exists() else {}
+        logs = [math.log(px.censored(treat[k]) / px.censored(empty[k])) for k in treat
+                if k in empty and (games is None or k[0] in games)]
+        nz = [d for d in logs if d != 0.0]
+        metric = "fotogramas desde el encendido hasta el primer paso en el mundo (T1), pareado juego$\\times$semilla"
+        crit = "razón mediana $<1$, Wilcoxon $p<0.05$"
+        if len(nz) < 6:
+            rows.append(row(question, metric, crit, "--", PENDING, "P-T1"))
+            continue
+        p = float(wilcoxon(nz).pvalue)
+        ratio = math.exp(sorted(logs)[len(logs) // 2])
+        result = (f"{sum(d < 0 for d in logs)} más rápidos / {sum(d > 0 for d in logs)} más lentos de {len(logs)}; "
+                  f"razón {ratio:.2f}; $p$={p:.2g}")
+        rows.append(row(question, metric, crit, result, PASS if ratio < 1 and p < 0.05 else FAIL, "P-T1"))
+        rows[-1]["cells"] = f"{sum(d < 0 for d in logs)} / {sum(d > 0 for d in logs)} & {ratio:.2f} & {p:.2g}"
+    t2 = load(ROOT / "artifacts" / "pixel" / "transfer" / "t2x" / "report.json")
+    question = "¿Lo explorado en juegos anteriores lo hace explorar más en el siguiente? (solo píxeles)"
+    metric = "casillas distintas visitadas (T2), cadena $-$ solo la KB propia, mismo estado inicial"
+    crit = "razón mediana $>1$, Wilcoxon $p<0.05$"
+    if not t2:
+        rows.append(row(question, metric, crit, "--", PENDING, "P-T2"))
+    else:
+        m = t2["tiles"]
+        rows.append(row(question, metric, crit,
+                        f"{m['better']} mejor / {m['worse']} peor de {m['pairs']}; razón {m['median_ratio']:.2f}; "
+                        f"$p$={m['wilcoxon_p']:.2g}",
+                        PASS if m["median_ratio"] > 1 and m["wilcoxon_p"] < 0.05 else FAIL, "P-T2"))
+        rows[-1]["cells"] = f"{m['better']} / {m['worse']} & {m['median_ratio']:.2f} & {m['wilcoxon_p']:.2g}"
+    return rows
+
+
 def build() -> list[dict[str, str]]:
     rows = [metric_validity(), *battle_rows(), cross_console(), *curriculum_rows(), places_row(), *place_novelty_rows(),
-            *evolution_rows()]
+            *evolution_rows(), *pixel_kb_rows()]
     rows.append(row("¿Termina el juego?", "medallas obtenidas", "$\\geq 1$ medalla", "0 (no se persigue la historia)",
                     FAIL, "--"))
     return rows
@@ -353,14 +400,22 @@ def main() -> None:
     generated = ROOT / "informe" / "generated"
     generated.mkdir(parents=True, exist_ok=True)
     (generated / "tab_score.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")
-    per = 7  # slides: verdict, question and result only, 7 rows per slide
-    for suffix, start in zip("abc", range(0, len(rows), per)):
+    per = 6  # slides: verdict, question and result only, 6 rows per slide
+    for suffix, start in zip("abcd", range(0, len(rows), per)):
         part = rows[start:start + per]
         lines = ["\\begin{tabular}{@{}cL{0.38\\textwidth}L{0.43\\textwidth}l@{}}", "\\toprule",
                  " & Pregunta & Resultado (IC 95\\%) & Exp. \\\\", "\\midrule"]
         lines += [f"{SYMBOL[r['verdict']]} & {r['question']} & {r['result']} & {r['source']} \\\\" for r in part]
         lines += ["\\bottomrule", "\\end{tabular}"]
         (generated / f"tab_score_{suffix}.tex").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    labels = ("Cadena, 8 juegos (T1)", "Cadena, DS no vistos (T1)", "Fusión de los otros 7 (T1)",
+              "Cadena, exploración (T2)")
+    pixel = [r for r in rows if r["source"].startswith("P-")]
+    lines = ["\\begin{tabular}{@{}clccc@{}}", "\\toprule",
+             " & Condición & mejor / peor & razón & $p$ \\\\", "\\midrule"]
+    lines += [f"{SYMBOL[r['verdict']]} & {label} & {r.get('cells', '-- & -- & --')} \\\\" for label, r in zip(labels, pixel)]
+    lines += ["\\bottomrule", "\\end{tabular}"]
+    (generated / "tab_pixel.tex").write_text("\n".join(lines) + "\n", encoding="utf-8")
     counts = {key: sum(1 for r in rows if r["verdict"] == key) for key in (PASS, FAIL, PARTIAL, PENDING)}
     print(ART / "scorecard.md", counts)
 
