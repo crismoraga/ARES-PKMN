@@ -495,7 +495,8 @@ def cmd_report(args: argparse.Namespace) -> int:
             f"{summary.get('gauge_agreement', [0, 0])[0]}/{summary.get('gauge_agreement', [0, 0])[1]} combates: por eso "
             f"no se usó como métrica primaria. Ajustada con PPO desde píxeles en seis puntos (GPU, $3\\cdot10^5$ pasos), "
             f"la misma red mejora en los puntos de entrenamiento ({short('ppo|ppo_ft|vistos')}) y gana el rival de Rojo "
-            f"6 de 10 veces, pero no en puntos de juegos no usados ({short('ppo|ppo_ft|no vistos')}): se especializa. "
+            f"6 de 10 veces, pero no en puntos de juegos no usados ({short('ppo|ppo_ft|no vistos')}); una segunda ronda con más juegos mejora "
+            f"aún más lo visto ({short('ppo|ppo_ft2|vistos')}) y empeora en la DS no vista ({short('ppo|ppo_ft2|DS no vistos')}): se especializa. "
             f"Una auditoría posterior mostró que en CP-A la métrica premia la velocidad (combates por minuto) y que "
             f"\\emph{{siempre A}} es determinista; sin el término de tiempo, las técnicas salvo el azar no se distinguen.")
     (gen / f"{OUT.name}_reading_report.tex").write_text(para + "\n", encoding="utf-8")

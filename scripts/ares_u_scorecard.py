@@ -383,7 +383,8 @@ def t3_rows() -> list[dict[str, str]]:
              ("ppo|empty", "¿Nuestro agente combate mejor que PPO (CNN entrenada en 5 juegos)?"),
              ("mash_a|empty", "¿Nuestro agente combate mejor que la heurística \\emph{siempre A}?"),
              ("ppo|ppo_ft|vistos", "¿Entrenar la red para combatir (PPO desde píxeles) mejora en los puntos de entrenamiento?"),
-             ("ppo|ppo_ft|no vistos", "¿Y en puntos de juegos no usados en ese entrenamiento (Esmeralda, Platino, Negro)?"))
+             ("ppo|ppo_ft|no vistos", "¿Y en puntos de juegos no usados en ese entrenamiento (Esmeralda, Platino, Negro)?"),
+             ("ppo|ppo_ft2|DS no vistos", "¿Una 2.ª ronda (recompensa auditada, + Esmeralda) generaliza a la DS no vista (Platino, Negro)?"))
     rows = []
     for key, question in specs:
         metric = "puntaje primario por punto de control (CP-B: gana y cuán rápido; CP-A: combates superados), pareado"
