@@ -381,7 +381,9 @@ def t3_rows() -> list[dict[str, str]]:
     rep = load(ROOT / "artifacts" / "pixel" / "t3" / "report.json")
     specs = (("empty|chain", "¿Combate mejor en un juego nuevo con lo aprendido en los anteriores? (solo píxeles)"),
              ("ppo|empty", "¿Nuestro agente combate mejor que PPO (CNN entrenada en 5 juegos)?"),
-             ("mash_a|empty", "¿Nuestro agente combate mejor que la heurística \\emph{siempre A}?"))
+             ("mash_a|empty", "¿Nuestro agente combate mejor que la heurística \\emph{siempre A}?"),
+             ("ppo|ppo_ft|vistos", "¿Entrenar la red para combatir (PPO desde píxeles) mejora en los puntos de entrenamiento?"),
+             ("ppo|ppo_ft|no vistos", "¿Y en puntos de juegos no usados en ese entrenamiento (Esmeralda, Platino, Negro)?"))
     rows = []
     for key, question in specs:
         metric = "puntaje primario por punto de control (CP-B: gana y cuán rápido; CP-A: combates superados), pareado"
@@ -501,7 +503,7 @@ def main() -> None:
                 for r in rows]
     compact += ["\\bottomrule", "\\end{tabular}"]
     (generated / "tab_score_compact.tex").write_text("\n".join(compact) + "\n", encoding="utf-8")
-    per = 7  # slides: verdict, question and result only, 7 rows per table (two tables per slide)
+    per = 8  # slides: verdict, question and result only, 7 rows per table (two tables per slide)
     for suffix, start in zip("abcd", range(0, len(rows), per)):
         part = rows[start:start + per]
         lines = ["\\begin{tabular}{@{}cL{0.38\\textwidth}L{0.43\\textwidth}l@{}}", "\\toprule",

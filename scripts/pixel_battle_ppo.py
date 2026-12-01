@@ -39,7 +39,7 @@ EP_STEPS = 256
 ACTIONS = ("NOOP", "UP", "DOWN", "LEFT", "RIGHT", "A", "B", "START", "SELECT")
 
 
-def worker(rank: int, seed: int, conn: Any) -> None:
+def worker(rank: int, seed: int, conn: Any, train_cps: tuple[str, ...] = TRAIN_CPS, out: Path = OUT) -> None:
     from ares_u.nav.env import FramePreprocessor
     from ares_u.pixel.agent import perceive
     from scripts.pixel_t3 import start
@@ -67,7 +67,7 @@ def worker(rank: int, seed: int, conn: Any) -> None:
                 env.close()
             except PermissionError:
                 pass
-        cp = TRAIN_CPS[int(rng.integers(len(TRAIN_CPS)))]
+        cp = train_cps[int(rng.integers(len(train_cps)))]
         env, _ = start(cp, int(rng.integers(1 << 30)))
         env.wait(int(rng.integers(0, 30)))  # desynchronise the workers
         g = gray(env.observe())
@@ -113,8 +113,8 @@ def worker(rank: int, seed: int, conn: Any) -> None:
                 try:
                     from PIL import Image
 
-                    Image.fromarray(rgb).save(OUT / "live_tmp.png")
-                    (OUT / "live_tmp.png").replace(OUT / "live.png")
+                    Image.fromarray(rgb).save(out / "live_tmp.png")
+                    (out / "live_tmp.png").replace(out / "live.png")
                 except OSError:
                     pass
             nxt = reset()
@@ -124,8 +124,8 @@ def worker(rank: int, seed: int, conn: Any) -> None:
                 try:
                     from PIL import Image
 
-                    Image.fromarray(rgb).save(OUT / "live_tmp.png")
-                    (OUT / "live_tmp.png").replace(OUT / "live.png")
+                    Image.fromarray(rgb).save(out / "live_tmp.png")
+                    (out / "live_tmp.png").replace(out / "live.png")
                 except OSError:
                     pass
         conn.send((nxt, r, done, info))
@@ -146,12 +146,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="auto", help="auto = DirectML GPU if available, else cpu")
+    ap.add_argument("--init", default=str(INIT))
+    ap.add_argument("--train-cps", nargs="+", default=list(TRAIN_CPS))
+    ap.add_argument("--out", default=str(OUT))
     args = ap.parse_args(argv)
+    global OUT
+    OUT = Path(args.out)
     OUT.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     torch.set_num_threads(4)
     device = resolve_device(args.device)
-    actor = load_policy(INIT, NavConfig("emerald")).eval()  # plays on the CPU next to the emulators
+    actor = load_policy(Path(args.init), NavConfig("emerald")).eval()  # plays on the CPU next to the emulators
     model = copy.deepcopy(actor).to(device).train()  # learns on the GPU (DirectML) when available
     opt = make_optimizer(list(model.parameters()), args.lr)
     print(f"learner device: {device}", flush=True)
@@ -163,12 +168,12 @@ def main(argv: list[str] | None = None) -> int:
     pipes, procs = [], []
     for rank in range(args.envs):
         a, b = ctx.Pipe()
-        p = ctx.Process(target=worker, args=(rank, args.seed, b), daemon=True)
+        p = ctx.Process(target=worker, args=(rank, args.seed, b, tuple(args.train_cps), OUT), daemon=True)
         p.start()
         pipes.append(a)
         procs.append(p)
     obs = np.stack([c.recv() for c in pipes])
-    (OUT / "config.json").write_text(json.dumps({**vars(args), "init": str(INIT), "train": TRAIN_CPS,
+    (OUT / "config.json").write_text(json.dumps({**vars(args), "train": args.train_cps,
                                                  "held_out": HELD_OUT, "ep_steps": EP_STEPS}), encoding="utf-8")
     metrics = OUT / "metrics.jsonl"
     metrics.write_text("", encoding="utf-8")
