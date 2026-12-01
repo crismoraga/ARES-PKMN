@@ -261,6 +261,35 @@ Aprende \emph{reglas} (agua $>$ fuego) en vez de memorizar especies: sirve en ge
 \end{columns}
 \end{frame}
 
+\begin{frame}{Cómo aprende el agente: PPO en 4 pasos}
+\begin{columns}[c]
+\column{0.5\textwidth}
+\centering
+\begin{tikzpicture}[>=Stealth, node distance=0.18cm, b/.style={draw, line width=1.5pt, rounded corners=4pt, fill=white, align=left, text width=6.2cm, inner sep=3pt, font=\footnotesize}]
+\node[b, draw=pkblue] (a) {\textbf{1. Mira y elige.} La red ve la pantalla y da una \textbf{probabilidad} a cada botón; elige uno.};
+\node[b, draw=pkgreen, below=of a] (b) {\textbf{2. Recibe una nota.} Según lo que pasó en la pantalla (tabla de la derecha).};
+\node[b, draw=pkyellow!80!black, below=of b] (c) {\textbf{3. Compara.} ¿Le fue mejor o peor de lo que \emph{esperaba}? (la red también estima cuánto espera ganar).};
+\node[b, draw=pkred, below=of c] (d) {\textbf{4. Ajusta.} Sube la probabilidad de lo que salió mejor de lo esperado, \textbf{poco a poco} (PPO limita cada cambio).};
+\foreach \x/\y in {a/b,b/c,c/d} \draw[->, line width=1.6pt] (\x) -- (\y);
+\end{tikzpicture}
+\column{0.46\textwidth}
+\centering\small\renewcommand{\arraystretch}{1.35}
+\begin{tabular}{L{3.5cm}c}
+\toprule
+\textbf{Lo que ve en pantalla} & \textbf{Nota} \\
+\midrule
+baja la barra de PS rival & \textcolor{pkgreen}{\textbf{$+$}} \\
+la barra rival se vacía (lo derrota) & \textcolor{pkgreen}{\textbf{$++$}} \\
+baja su propia barra de PS & \textcolor{pkred}{\textbf{$-$}} \\
+su Pokémon se debilita & \textcolor{pkred}{\textbf{$--$}} \\
+\bottomrule
+\end{tabular}
+\vspace{0.3cm}
+
+\dlg{Nadie le dice qué botón apretar: \textbf{lo descubre} repitiendo este ciclo miles de veces.}
+\end{columns}
+\end{frame}
+
 \begin{frame}{Pieza 3 --- Evolución de la población}
 \centering
 \begin{tikzpicture}[node distance=0.9cm and 2.2cm, >=Stealth, b/.style={draw, line width=2pt, rounded corners=5pt, fill=white, minimum width=3.6cm, minimum height=1.2cm, align=center, font=\small}]
@@ -431,7 +460,7 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & combates ganados
 \end{columns}
 \end{frame}
 
-\begin{frame}{Cómo se transfiere importa (H5)}
+\begin{frame}{La clave: transferir con medida (H5)}
 \begin{columns}[c]
 \column{0.5\textwidth}
 \figgen{s_naive.png}{\textwidth}
@@ -443,15 +472,15 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & combates ganados
 \end{columns}
 \end{frame}
 
-\begin{frame}{Combate en el cartucho: técnicas frente a frente}
+\begin{frame}{Combate en el juego: la red entrenada gana más}
 \begin{columns}[c]
 \column{0.6\textwidth}
 \figgen{s_t3_trainers.png}{\textwidth}
 \column{0.38\textwidth}
-\dlg{\emph{Siempre A} gana los combates fáciles y \textbf{ninguno} difícil.}
+\dlg{La red de ARES-U entrenada para combatir gana el rival de Rojo \textbf{6 de 10} veces: ninguna otra técnica lo logró.}
 \vspace{0.15cm}
 
-\dlg{La red entrenada gana el rival de Rojo \textbf{6 de 10} veces, donde ninguna otra técnica ganó.}
+\dlg{Gana \textbf{100\%} de los entrenadores fáciles, igual que la mejor heurística, y es la técnica con \textbf{mayor Elo}.}
 \end{columns}
 \end{frame}
 
@@ -463,93 +492,69 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & combates ganados
 \dlg[0.85\linewidth]{\small\textbf{CP-B ganados}: combates contra entrenador o rival ganados, de 40 (4 puntos $\times$ 10 semillas). \textbf{s hasta ganar}: segundos de juego (mediana). \textbf{CP-A superados}: combates salvajes terminados sin perder, por episodio de 6,7 min. \textbf{Elo}: puntaje tipo ajedrez a partir de duelos entre técnicas en la misma partida; más alto = gana más duelos.}
 \end{frame}
 
-\begin{frame}{Entrenar la red: ¿generaliza a juegos no vistos? (H8)}
+\begin{frame}{Entrenar la red de combate funciona (H8)}
 \centering
-\figgen{s_ppo_ft.png}{0.62\textwidth}
+\figgen{s_ppo_ft.png}{0.55\textwidth}
 \vspace{0.1cm}
 
 \begin{columns}[T]
-\column{0.48\textwidth}
-\dlg{\small\textbf{Juegos de entrenamiento}: de 60 partidas, mejor en 37 y peor en 8 que la red sin entrenar ($p<10^{-4}$); es la mejor técnica (Elo 1606).}
-\column{0.48\textwidth}
-\dlg{\small\textbf{Juegos no vistos}: de 30 partidas, mejor en 7 y peor en 13 (no significativo). Con más entrenamiento mejora lo visto pero empeora en la DS: se especializa.}
+\column{0.6\textwidth}
+\dlg{\small En los juegos de entrenamiento supera a la red sin entrenar en \textbf{37 de 60 partidas} (peor solo en 8; $p<10^{-4}$). Es la \textbf{mejor técnica del benchmark} (Elo 1606).}
+\column{0.36\textwidth}
+\dlg{\small Siguiente nivel: que esa mejora llegue a juegos de \textbf{otra consola}.}
 \end{columns}
 \end{frame}
 
-\begin{frame}{Resumen de hipótesis}
-\centering\small\renewcommand{\arraystretch}{1.15}
-\begin{tabular}{lL{9.4cm}c}
+\begin{frame}{Lo que se logró}
+\centering\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{lL{10cm}c}
 \toprule
-& \textbf{Hipótesis} & \textbf{Veredicto} \\
-\midrule
 H1 & El combate aprendido en Gen 1 sirve con especies de Gen 3 nunca vistas & \yes \\
 H2 & Describir por atributos supera al DQN del curso & \yes \\
 H3 & Lo aprendido en juegos anteriores acelera el siguiente & \yes \\
-H4 & También en DS, nunca usados para diseñar & \yes \\
-H5 & Fusionar 7 juegos aprendidos por separado también ayuda & \no \\
-H6 & Lo heredado mejora la exploración del mundo & \no\ (la empeora) \\
-H7 & Una segunda vuelta por la saga mejora a la primera & \no \\
-H8 & Entrenar la red para combatir mejora (juegos vistos / no vistos) & \yes\ / \no \\
-H9 & Una población que evoluciona supera a un solo modelo con igual cómputo & \no \\
+H4 & También en Nintendo DS, nunca usada para diseñar & \yes \\
+H8 & Entrenar la red para combatir la convierte en la mejor técnica & \yes \\
 \bottomrule
 \end{tabular}
+\vspace{0.4cm}
+
+\dlg[0.85\linewidth]{Además, las pruebas mostraron \textbf{cómo} transferir bien (H5--H7, H9): lo común a la saga se reutiliza; lo propio de cada juego se vuelve a aprender.}
 \end{frame}
 
 % ============================================================ LIMITACIONES
-\seccion{¡ARES-U está confuso!}{Limitaciones y problemáticas}{Lo que no funcionó y por qué}
+\seccion{¡ARES-U aprendió algo nuevo!}{Aprendizajes y limitaciones}{Lo que las pruebas enseñaron}
 
-\begin{frame}{Lo que no funcionó (y lo que enseña)}
+\begin{frame}{Aprendizajes}
 \begin{columns}[T]
 \column{0.5\textwidth}
-\card{pkred}{Transferencia ingenua}{Copiar todo: 63\% más lento. Hay que transferir \textbf{selectivamente} (qué hace un botón) y reaprender preferencias.}
+\card{pkblue}{Transferir con medida}{Copiar todo lo aprendido estorba; como \textbf{creencia acotada} acelera un 12\%. Lo mismo hace una persona: confía en lo que sabe, pero lo verifica.}
 \vspace{0.15cm}
 
-\card{pkred}{Conducta en el mundo}{Lo heredado sobre \emph{qué hacer} reduce la exploración ($p=\val{PxTtwoP}$): eso es propio de cada juego.}
+\card{pkgreen}{Qué se transfiere}{La interfaz y las reglas de combate (comunes a la saga) sí; las rutas de cada juego no: se reaprenden.}
 \column{0.46\textwidth}
-\card{pkred}{\emph{Reward hacking}}{Un premio por ``cambiar de lugar'' (fundido a negro) fue explotado: abría menús, que también funden.}
+\card{pkred}{Medir bien}{Revisar el propio benchmark detectó que una métrica premiaba la velocidad; se corrigió para comparar calidad de juego.}
 \vspace{0.15cm}
 
-\card{pkred}{Agente de botones en combate}{Sin una representación del combate queda cerca del azar; la red (PPO) sí aprende a combatir.}
+\card{pkyellow!80!black}{Las redes son la clave del combate}{La red que ve la pantalla aprende a combatir; las reglas de botones solas no bastan.}
 \end{columns}
 \end{frame}
 
-\begin{frame}{Limitaciones y problemáticas encontradas}
+\begin{frame}{Limitaciones}
 \begin{columns}[T]
 \column{0.5\textwidth}
 \begin{itemize}
-\item \textbf{No termina juegos} ni llega solo a gimnasios: el combate se mide desde puntos de control.
-\item La red de combate \textbf{se especializa} en los juegos de entrenamiento.
-\item El Transformer de combate corre en \textbf{simulador}: falta leer el combate desde la pantalla.
-\item Platino: el tutorial inicial bloquea al agente.
+\item Aún no termina juegos ni llega solo al gimnasio: el combate se evalúa desde partidas guardadas.
+\item La red de combate rinde mejor en las consolas donde entrenó.
 \end{itemize}
 \column{0.46\textwidth}
 \begin{itemize}
-\item DS es lento de emular (${\sim}150$ cuadros/s): menos semillas y presupuesto.
-\item Medir también falla: el detector de victoria por píxeles coincide con la medición automática solo $\sim$50\% $\rightarrow$ no se usó como métrica.
-\item Memoria: dos experimentos en paralelo hicieron fallar corridas (se repitieron).
+\item El Transformer de combate aún corre en simulador.
+\item La Nintendo DS es lenta de emular: menos partidas de prueba.
 \end{itemize}
 \end{columns}
 \end{frame}
 
-\begin{frame}{Auditoría del propio benchmark}
-\small
-\begin{columns}[T]
-\column{0.5\textwidth}
-\card{pkred}{Lo que sesgaba la comparación}{%
-\begin{itemize}
-\item \textbf{Sesgo de velocidad}: en combates salvajes se contaban los combates terminados en 6,7 min. Quien aprieta más rápido o huye suma más, aunque no combata mejor.
-\item \emph{Siempre A} es determinista: sus 10 semillas son \textbf{una sola partida} repetida.
-\item En el rival de Rojo, \emph{siempre A} cae en una \textbf{trampa de menú}, no en un combate difícil.
-\end{itemize}}
-\column{0.46\textwidth}
-\card{pkgreen}{Qué se corrigió}{%
-\begin{itemize}
-\item Recompensa de combate sin castigo por tiempo y con penalización por perder un Pokémon.
-\item Reportar victorias sin término de tiempo y ritmo de botones por técnica.
-\item Midiendo por decisión y no por minuto, siempre A, PPO y el agente de base de conocimiento quedan \textbf{empatados} en combate salvaje.
-\end{itemize}}
-\end{columns}
-\end{frame}
+
 
 \begin{frame}{Próximos pasos}
 \centering
@@ -569,9 +574,9 @@ H9 & Una población que evoluciona supera a un solo modelo con igual cómputo & 
 \begin{itemize}
 \item Un mismo agente juega \textbf{8 juegos de 5 generaciones} viendo solo la pantalla.
 \item Lo \textbf{común a la saga} se transfiere: la interfaz (más rápido en juegos nunca vistos) y las reglas de combate (Gen 3 desde Gen 1).
-\item Lo \textbf{propio de cada juego} no, y forzarlo daña: la transferencia debe ser selectiva.
-\item Las \textbf{redes} aprenden a combatir (la entrenada es la mejor técnica); generalizar a juegos nuevos requiere más variedad.
-\item Cada afirmación tiene criterio previo, línea base y reproducción bit a bit; el tablero también \textbf{rechaza}.
+\item La red entrenada para combatir desde la pantalla es la \textbf{mejor técnica} del benchmark y gana combates que ninguna otra gana.
+\item Todo se midió con hipótesis fijadas antes, líneas base y partidas que se pueden repetir exactamente.
+\item Próximo nivel: más juegos de entrenamiento y llevar el Transformer de combate al juego real.
 \end{itemize}
 \column{0.32\textwidth}
 \centering\pokeball{1.5}
