@@ -386,7 +386,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                          f"{np.nanmean([r['final_hp'] for r in rs]):.2f} |")
     lines += ["", "## Comparaciones pareadas del puntaje primario (punto×semilla)", "",
               "| A → B | pares | B mejor | B peor | empates | p (signos) |", "|---|---|---|---|---|---|"]
-    for a, b in (("random", "empty"), ("mash_a", "empty"), ("ppo", "empty"), ("empty", "chain"), ("ppo", "chain"),
+    for a, b in (("random", "mash_a"), ("random", "ppo"), ("random", "empty"), ("mash_a", "empty"), ("ppo", "empty"), ("empty", "chain"), ("ppo", "chain"),
                  ("mash_a", "chain")):
         keys = [k for k in data[b] if k in data[a]]
         if not keys:
@@ -435,7 +435,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     tex += ["\\bottomrule", "\\end{tabular}"]
     gen = ROOT / "informe" / "generated"
     gen.mkdir(parents=True, exist_ok=True)
-    (gen / "tab_t3.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")
+    (gen / f"tab_{OUT.name}.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")
 
     def cmp_text(key: str, label: str) -> str:
         c = summary.get(key)
@@ -449,7 +449,25 @@ def cmd_report(args: argparse.Namespace) -> int:
                f"\\item {cmp_text('ppo|empty', 'Nuestro agente vs PPO')}.",
                f"\\item {cmp_text('mash_a|empty', 'Nuestro agente vs siempre A')}.",
                f"\\item Elo: {rank}.", "\\end{itemize}"]
-    (gen / "t3_reading.tex").write_text("\n".join(reading) + "\n", encoding="utf-8")
+    (gen / f"{OUT.name}_reading.tex").write_text("\n".join(reading) + "\n", encoding="utf-8")
+
+    def short(key: str) -> str:
+        c = summary.get(key)
+        if not c:
+            return "pendiente"
+        mant, _, ex = f"{c['p']:.2g}".partition("e")
+        pv = f"{mant}\\times10^{{{int(ex)}}}" if ex else mant
+        return f"{c['better']} frente a {c['worse']} pares, $p={pv}$"
+
+    para = (f"En el cartucho, la política PPO de E4, entrenada para explorar (no para combatir) y nunca en estos puntos, supera al azar "
+            f"({short('random|ppo')}), y también la heurística \\emph{{siempre A}} ({short('random|mash_a')}). "
+            f"El agente E7 no: queda por debajo de PPO ({short('ppo|empty')}) y de \\emph{{siempre A}} "
+            f"({short('mash_a|empty')}), cerca del azar; la hipótesis es que la novedad visual premia abrir la mochila y "
+            f"el equipo en vez de atacar (la variante 0.5 lo pone a prueba). Con la KB de puntos anteriores mejora en {short('empty|chain')} (no significativo). "
+            f"El detector de victoria por píxeles coincide con la regla RAM solo en "
+            f"{summary.get('gauge_agreement', [0, 0])[0]}/{summary.get('gauge_agreement', [0, 0])[1]} combates: por eso "
+            f"no se usó como métrica primaria.")
+    (gen / f"{OUT.name}_reading_report.tex").write_text(para + "\n", encoding="utf-8")
     text = "\n".join(lines) + "\n"
     (OUT / "report.md").write_text(text, encoding="utf-8")
     print(text)

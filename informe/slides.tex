@@ -246,6 +246,7 @@ CP-B: combate contra entrenador o rival (Rojo, Cristal, R.~Fuego, Negro), no se 
 \item Conducta en el mundo: lo heredado \textbf{reduce} la exploración ($p=\val{PxTtwoP}$); sale solo combinando consecuencias y valores.
 \item Segunda vuelta no supera a la primera: el tope del prior limita.
 \item Población evolutiva = linaje único con igual cómputo; señal de lugar explotada (\emph{reward hacking}).
+\item \textbf{Combate en el cartucho}: el agente de base de conocimiento queda cerca del azar; PPO y \emph{siempre A} lo superan. Decidir en combate requiere una red, no un bandido por botón.
 \end{itemize}
 \end{columns}
 \end{frame}
@@ -270,6 +271,7 @@ CP-B: combate contra entrenador o rival (Rojo, Cristal, R.~Fuego, Negro), no se 
 \begin{itemize}
 \item Un mismo agente corre en \textbf{8 juegos de 5 generaciones} viendo solo la pantalla, y lo aprendido en unos \textbf{acelera} los que nunca vio.
 \item Lo que pasa es lo \textbf{común a la saga} (interfaz, reglas de tipos); lo propio de cada juego (qué hacer en el mundo) no, y forzarlo daña: la transferencia debe ser factorizada.
+\item Las \textbf{redes} transfieren conducta (Transformer en combate, CNN+PPO en exploración y combate); la base de conocimiento transfiere la \textbf{interfaz}. Unirlas, leyendo el combate desde la pantalla, es el siguiente paso.
 \item Cada afirmación tiene criterio previo, línea base, prueba no vista y reproducción bit a bit; el tablero también \textbf{rechaza}.
 \end{itemize}
 \vspace{0.4cm}
