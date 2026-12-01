@@ -57,11 +57,15 @@ CHECKPOINTS = {"rojo_A": ("rojo", "rojo_wild_battle_1badge.state"), "rojo_B": ("
                "negro_B": ("negro", "negro_rival_battle_menu.state")}
 ORDER = tuple(CHECKPOINTS)
 BUDGET = {"gb": 24_000, "gbc": 24_000, "gba": 24_000, "nds": 16_000}
-AGENTS = ("random", "mash_a", "ppo", "empty", "chain", "ppo_ft")
+AGENTS = ("random", "mash_a", "ppo", "empty", "chain", "ppo_ft", "ppo_ft2")
 # ppo_ft: the E4 CNN fine-tuned for battle with PPO from pixels (scripts/pixel_battle_ppo.py), trained ONLY on
 # rojo_A rojo_B cristal_A cristal_B firered_A firered_B; emerald_A platino_A negro_B are held out. Declared before
 # evaluating: primary = paired score ppo -> ppo_ft on the held-out checkpoints, and on the training ones.
 PPO_FT_POLICY = ROOT / "artifacts" / "pixel" / "battle_ppo" / "final.pt"
+# ppo_ft2: round 2 from ppo_ft with the audited reward (truncation bootstrap, no time penalty, symmetric HP, own-faint
+# penalty) and emerald_A added to training; held out: platino_A, negro_B (both DS). Declared before evaluating:
+# primary = paired score ppo_ft -> ppo_ft2 and ppo -> ppo_ft2 on platino_A + negro_B.
+PPO_FT2_POLICY = ROOT / "artifacts" / "pixel" / "battle_ppo2" / "final.pt"
 PPO_POLICY = ROOT / "artifacts" / "ares_u" / "e4" / "finetune" / "seed{k}" / "stage4_negro" / "final.pt"
 OUT = ROOT / "artifacts" / "pixel" / os.environ.get("ARES_T3_TAG", "t3")  # t3 = agent 0.4, t3v05 = 0.5
 GOAL_ONLY = os.environ.get("ARES_T3_TAG", "t3") != "t3"  # 0.5: damage-only reward inside battles
@@ -206,6 +210,8 @@ def cmd_episode(args: argparse.Namespace) -> int:
             agent = PPOAgent(args.seed)
         elif args.agent == "ppo_ft":
             agent = PPOAgent(args.seed, PPO_FT_POLICY)
+        elif args.agent == "ppo_ft2":
+            agent = PPOAgent(args.seed, PPO_FT2_POLICY)
         else:
             agent = PixelAgent(kb, env.console, args.seed, learn=True, transfer="bounded", hp_reward=1.0,
                                battle_goal_only=GOAL_ONLY)
@@ -358,7 +364,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
 
     data = {a: load(a) for a in AGENTS}
-    names = {"random": "azar", "mash_a": "siempre A", "ppo": "PPO (E4)", "ppo_ft": "PPO combate (ajustado)",
+    names = {"random": "azar", "mash_a": "siempre A", "ppo": "PPO (E4)", "ppo_ft": "PPO combate (ajustado)", "ppo_ft2": "PPO combate ronda 2",
              "empty": "agente sin KB",
              "chain": "agente con KB previa"}
     lines = ["# T3: combate desde puntos de control (primer Pokémon ya en el equipo)", "",
@@ -405,8 +411,9 @@ def cmd_report(args: argparse.Namespace) -> int:
         summary[f"{a}|{b}"] = {"n": len(keys), "better": better, "worse": worse, "p": p}
         lines.append(f"| {names[a]} → {names[b]} | {len(keys)} | {better} | {worse} | {len(keys) - better - worse} | {p:.3g} |")
     held = ("emerald_A", "platino_A", "negro_B")
-    for split, cps in (("vistos", [c for c in ORDER if c not in held]), ("no vistos", list(held))):
-        for a, b in (("ppo", "ppo_ft"), ("mash_a", "ppo_ft")):
+    for split, cps in (("vistos", [c for c in ORDER if c not in held]), ("no vistos", list(held)),
+                       ("DS no vistos", ["platino_A", "negro_B"])):
+        for a, b in (("ppo", "ppo_ft"), ("mash_a", "ppo_ft"), ("ppo", "ppo_ft2"), ("ppo_ft", "ppo_ft2")):
             keys = [k for k in data[b] if k in data[a] and k[0] in cps]
             if not keys:
                 continue
