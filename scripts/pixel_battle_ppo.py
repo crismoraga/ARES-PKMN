@@ -90,7 +90,7 @@ def worker(rank: int, seed: int, conn: Any, train_cps: tuple[str, ...] = TRAIN_C
             env.press(frozenset({name}), 6, 18)
         rgb = env.observe()
         bars = perceive(rgb).bars
-        r = -0.002
+        r = 0.0
         if len(bars) >= 2:
             f, o = bars[0], bars[-1]
             if foe is not None and f < foe - 0.02:
@@ -100,7 +100,9 @@ def worker(rank: int, seed: int, conn: Any, train_cps: tuple[str, ...] = TRAIN_C
                     r += 2.0
                     ep_wins += 1
             if own is not None and o < own - 0.02:
-                r -= 1.5 * (own - o)
+                r -= 3.0 * (own - o)
+                if o <= 0.02:
+                    r -= 2.0
             foe, own = f, o
         stack = stack[1:] + [gray(rgb)]
         steps += 1
@@ -108,7 +110,7 @@ def worker(rank: int, seed: int, conn: Any, train_cps: tuple[str, ...] = TRAIN_C
         done = steps >= EP_STEPS
         info: dict[str, Any] = {}
         if done:
-            info = {"ret": ep_ret, "dmg": ep_dmg, "wins": ep_wins}
+            info = {"ret": ep_ret, "dmg": ep_dmg, "wins": ep_wins, "final_obs": np.stack(stack)}
             if rank == 0:
                 try:
                     from PIL import Image
@@ -132,6 +134,7 @@ def worker(rank: int, seed: int, conn: Any, train_cps: tuple[str, ...] = TRAIN_C
 
 
 def main(argv: list[str] | None = None) -> int:
+    global OUT
     import torch
 
     import copy
@@ -150,7 +153,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--train-cps", nargs="+", default=list(TRAIN_CPS))
     ap.add_argument("--out", default=str(OUT))
     args = ap.parse_args(argv)
-    global OUT
     OUT = Path(args.out)
     OUT.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
@@ -178,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
     metrics = OUT / "metrics.jsonl"
     metrics.write_text("", encoding="utf-8")
     t0, update, total = time.time(), 0, 0
-    gamma, lam, clip = 0.99, 0.95, 0.2
+    gamma, lam, clip = 0.99, 0.95, 0.2  # defined before the rollout (used by the truncation bootstrap)
     recent: list[dict[str, float]] = []
     while time.time() - t0 < args.minutes * 60:
         T, N = args.rollout, args.envs
@@ -202,7 +204,13 @@ def main(argv: list[str] | None = None) -> int:
             obs = np.stack([o[0] for o in outs])
             b_rew[t] = [o[1] for o in outs]
             b_done[t] = [float(o[2]) for o in outs]
-            recent += [o[3] for o in outs if o[3]]
+            for i, o in enumerate(outs):
+                if o[3]:
+                    # the step limit is a truncation, not the end of the game: bootstrap V(final observation)
+                    with torch.no_grad():
+                        vfin = actor(torch.from_numpy(o[3]["final_obs"][None]).float().div_(255.0))[1][0, 0].item()
+                    b_rew[t, i] += gamma * vfin
+                    recent.append({k: v for k, v in o[3].items() if k != "final_obs"})
         with torch.no_grad():
             b_val[T] = actor(torch.from_numpy(obs).float().div_(255.0))[1][:, 0].numpy()
         adv = np.zeros((T, N), dtype=np.float32)
