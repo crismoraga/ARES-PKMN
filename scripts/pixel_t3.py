@@ -57,7 +57,11 @@ CHECKPOINTS = {"rojo_A": ("rojo", "rojo_wild_battle_1badge.state"), "rojo_B": ("
                "negro_B": ("negro", "negro_rival_battle_menu.state")}
 ORDER = tuple(CHECKPOINTS)
 BUDGET = {"gb": 24_000, "gbc": 24_000, "gba": 24_000, "nds": 16_000}
-AGENTS = ("random", "mash_a", "ppo", "empty", "chain")
+AGENTS = ("random", "mash_a", "ppo", "empty", "chain", "ppo_ft")
+# ppo_ft: the E4 CNN fine-tuned for battle with PPO from pixels (scripts/pixel_battle_ppo.py), trained ONLY on
+# rojo_A rojo_B cristal_A cristal_B firered_A firered_B; emerald_A platino_A negro_B are held out. Declared before
+# evaluating: primary = paired score ppo -> ppo_ft on the held-out checkpoints, and on the training ones.
+PPO_FT_POLICY = ROOT / "artifacts" / "pixel" / "battle_ppo" / "final.pt"
 PPO_POLICY = ROOT / "artifacts" / "ares_u" / "e4" / "finetune" / "seed{k}" / "stage4_negro" / "final.pt"
 OUT = ROOT / "artifacts" / "pixel" / os.environ.get("ARES_T3_TAG", "t3")  # t3 = agent 0.4, t3v05 = 0.5
 GOAL_ONLY = os.environ.get("ARES_T3_TAG", "t3") != "t3"  # 0.5: damage-only reward inside battles
@@ -135,7 +139,7 @@ class MashA(RandomAgent):
 class PPOAgent(RandomAgent):
     """E4 PPO policy: grayscale 84x84 stack of 4 (top screen on DS), 9 universal actions, 24-frame repeat."""
 
-    def __init__(self, seed: int) -> None:
+    def __init__(self, seed: int, policy: Path | None = None) -> None:
         super().__init__(seed)
         import torch
 
@@ -144,7 +148,8 @@ class PPOAgent(RandomAgent):
 
         torch.set_num_threads(1)
         self.torch = torch
-        self.model = load_policy(Path(str(PPO_POLICY).format(k=seed % 3)), NavConfig("emerald")).eval()
+        path = policy if policy is not None else Path(str(PPO_POLICY).format(k=seed % 3))
+        self.model = load_policy(path, NavConfig("emerald")).eval()
         self.pre = FramePreprocessor(84, 84)
         self.stack: list[Any] = []
         self.gen = torch.Generator().manual_seed(seed)
@@ -199,6 +204,8 @@ def cmd_episode(args: argparse.Namespace) -> int:
             agent = MashA(args.seed)
         elif args.agent == "ppo":
             agent = PPOAgent(args.seed)
+        elif args.agent == "ppo_ft":
+            agent = PPOAgent(args.seed, PPO_FT_POLICY)
         else:
             agent = PixelAgent(kb, env.console, args.seed, learn=True, transfer="bounded", hp_reward=1.0,
                                battle_goal_only=GOAL_ONLY)
@@ -319,9 +326,9 @@ def chain(seed: int) -> None:
 
 def cmd_run(args: argparse.Namespace) -> int:
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futs = [pool.submit(chain, s) for s in args.seeds]
+        futs = [pool.submit(chain, s) for s in args.seeds] if "chain" in args.agents else []
         futs += [pool.submit(run_one, g, s, a, None) for s in args.seeds for g in ORDER
-                 for a in ("random", "mash_a", "ppo", "empty")]
+                 for a in args.agents if a != "chain"]
         for f in futs:
             f.result()
     return 0
@@ -351,7 +358,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
 
     data = {a: load(a) for a in AGENTS}
-    names = {"random": "azar", "mash_a": "siempre A", "ppo": "PPO (E4)", "empty": "agente sin KB",
+    names = {"random": "azar", "mash_a": "siempre A", "ppo": "PPO (E4)", "ppo_ft": "PPO combate (ajustado)",
+             "empty": "agente sin KB",
              "chain": "agente con KB previa"}
     lines = ["# T3: combate desde puntos de control (primer Pokémon ya en el equipo)", "",
              "Mismo estado inicial, semilla y límite de seguridad (GB/GBA 24k fotogramas = 6,7 min de juego; DS 16k). "
@@ -396,6 +404,18 @@ def cmd_report(args: argparse.Namespace) -> int:
         p = float(binomtest(better, better + worse).pvalue) if better + worse else math.nan
         summary[f"{a}|{b}"] = {"n": len(keys), "better": better, "worse": worse, "p": p}
         lines.append(f"| {names[a]} → {names[b]} | {len(keys)} | {better} | {worse} | {len(keys) - better - worse} | {p:.3g} |")
+    held = ("emerald_A", "platino_A", "negro_B")
+    for split, cps in (("vistos", [c for c in ORDER if c not in held]), ("no vistos", list(held))):
+        for a, b in (("ppo", "ppo_ft"), ("mash_a", "ppo_ft")):
+            keys = [k for k in data[b] if k in data[a] and k[0] in cps]
+            if not keys:
+                continue
+            d = np.array([primary(data[b][k]) - primary(data[a][k]) for k in keys])
+            better, worse = int((d > 0).sum()), int((d < 0).sum())
+            p = float(binomtest(better, better + worse).pvalue) if better + worse else math.nan
+            summary[f"{a}|{b}|{split}"] = {"n": len(keys), "better": better, "worse": worse, "p": p}
+            lines.append(f"| {names[a]} → {names[b]} ({split}) | {len(keys)} | {better} | {worse} | "
+                         f"{len(keys) - better - worse} | {p:.3g} |")
     elo = {a: 1500.0 for a in AGENTS if data[a]}
     keys_all = sorted(set().union(*[set(d) for d in data.values()]))
     for _ in range(30):
@@ -487,6 +507,7 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("run")
     r.add_argument("--seeds", type=int, nargs="+", default=list(range(10)))
     r.add_argument("--workers", type=int, default=15)
+    r.add_argument("--agents", nargs="+", default=["random", "mash_a", "ppo", "empty", "chain"])
     sub.add_parser("report")
     args = ap.parse_args(argv)
     return {"episode": cmd_episode, "run": cmd_run, "report": cmd_report}[args.cmd](args)
