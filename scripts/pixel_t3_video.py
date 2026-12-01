@@ -20,8 +20,8 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.pixel_t3 import CHECKPOINTS, OUT, start  # noqa: E402
 
-LANES = (("mash_a", "Heurística: siempre A", (120, 120, 120)), ("ppo", "PPO (E4, red CNN, otros juegos)", (46, 134, 193)),
-         ("empty", "Nuestro agente SIN conocimiento previo", (39, 174, 96)),
+LANES = (("mash_a", "Heurística: siempre A", (120, 120, 120)), ("ppo", "PPO sin ajustar (E4)", (46, 134, 193)),
+         ("ppo_ft", "PPO ENTRENADO para combatir (píxeles)", (27, 79, 138)),
          ("chain", "Nuestro agente CON conocimiento de juegos anteriores", (192, 57, 43)))
 TITLE = {"rojo": "Pokémon Rojo (GB)", "cristal": "Pokémon Cristal (GBC)", "firered": "Pokémon Rojo Fuego (GBA)",
          "emerald": "Pokémon Esmeralda (GBA)", "platino": "Pokémon Platino (DS)", "negro": "Pokémon Negro (DS)"}
@@ -98,14 +98,14 @@ def main(argv: list[str] | None = None) -> int:
         ends = [r["cp_end_at"] or r["frames"] for r in runs.values()]
         until = min(args.max_frames, max(ends) + 600)
         card([(TITLE[game], f_big, (255, 255, 255)), (f"Punto de control {cp[-1]}: {KIND[cp[-1]]}", f_mid, (250, 210, 60)),
-              ("El agente con conocimiento previo nunca jugó este juego: aprendió en los anteriores", f_small, (210, 210, 210))], 2.5)
+              ("Misma partida guardada y semilla para las 4 técnicas; resultado de 10 semillas en las diapositivas", f_small, (210, 210, 210))], 2.5)
         frames = {k: replay(r, args.every, until) for k, r in runs.items()}
         n = max(len(v) for v in frames.values())
         cw, ch = (W - 30) // 2, (H - 90) // 2
         for i in range(n + args.fps):
             img = Image.new("RGB", (W, H), (16, 18, 26))
             d = ImageDraw.Draw(img)
-            d.text((14, 8), f"{TITLE[game]}   punto {cp[-1]}   semilla {args.seed}   x{speed:.0f}", fill=(230, 230, 230), font=f_mid)
+            d.text((14, 8), f"{TITLE[game]}   punto {cp[-1]}   semilla {args.seed} (ilustrativa)   x{speed:.0f}", fill=(230, 230, 230), font=f_mid)
             for slot, (key, label, color) in enumerate(LANES):
                 if key not in runs:
                     continue
@@ -137,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     if rep.exists():
         summ = json.loads(rep.read_text(encoding="utf-8"))
         elo = sorted(summ.get("elo", {}).items(), key=lambda t: -t[1])
-        names = {"random": "azar", "mash_a": "siempre A", "ppo": "PPO (E4)", "empty": "agente sin KB", "chain": "agente con KB previa"}
+        names = {"random": "azar", "mash_a": "siempre A", "ppo": "PPO (E4)", "ppo_ft": "PPO entrenado", "empty": "agente sin KB", "chain": "agente con KB previa"}
         card([("Resultado en 10 semillas × 9 puntos de control (Elo por duelos)", f_big, (255, 255, 255))]
              + [(f"{names.get(a, a)}: {v:.0f}", f_mid, (250, 210, 60)) for a, v in elo], 7)
     proc.stdin.close()

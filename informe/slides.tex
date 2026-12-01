@@ -43,10 +43,9 @@
   \end{tikzpicture}}
 \newcommand{\card}[4][\linewidth]{%
   \begin{tikzpicture}
-    \node[draw=#2, line width=1.5pt, rounded corners=4pt, fill=white, inner sep=6pt, text width=#1-16pt,
-          anchor=north] (c) {\rule{0pt}{0.55cm}\small #4};
-    \node[fill=#2, text=white, rounded corners=4pt, inner sep=4pt, text width=#1-16pt, font=\bfseries\small,
-          anchor=north] at (c.north) {#3};
+    \node[fill=#2, text=white, inner sep=5pt, text width=#1-16pt, font=\bfseries\small, anchor=north] (h) at (0,0) {#3};
+    \node[draw=#2, line width=1.5pt, fill=white, inner sep=6pt, text width=#1-16pt, anchor=north] (c) at (h.south) {\small #4};
+    \node[fill=#2, text=white, inner sep=5pt, text width=#1-16pt, font=\bfseries\small, anchor=north] at (0,0) {#3};
   \end{tikzpicture}}
 \newcommand{\bignum}[2]{{\color{#1}\fontsize{30}{32}\selectfont\bfseries #2}}
 \newcommand{\yes}{{\color{pkgreen}\large$\checkmark$}}
@@ -156,8 +155,8 @@
 \end{frame}
 
 \begin{frame}{Sus limitantes}
-\centering\renewcommand{\arraystretch}{1.5}
-\begin{tabular}{L{4.8cm}C{2.2cm}C{2.4cm}C{2.4cm}C{2.2cm}}
+\centering\small\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{L{4.6cm}C{1.9cm}C{2.2cm}C{2.2cm}C{1.9cm}}
 \toprule
  & \textbf{RL (Red)} & \textbf{LLM+harness} & \textbf{Bots combate} & \textbf{\textcolor{pkred}{ARES-U}} \\
 \midrule
@@ -213,7 +212,7 @@ Sin scripts ni reglas del juego a mano & \no & \no & \yes & \yes \\
 
 \begin{frame}{Arquitectura}
 \centering
-\resizebox{0.97\textwidth}{!}{%
+\resizebox{!}{0.62\textheight}{%
 \begin{tikzpicture}[>=Stealth, box/.style={draw, line width=1.5pt, rounded corners=4pt, fill=white, align=center, minimum height=1.3cm, font=\small}]
   \node[box, draw=pkdark, minimum width=2.6cm] (scr) {\textbf{Pantalla}\\RGB nativo};
   \node[box, draw=pkblue, right=0.8cm of scr, minimum width=3.2cm] (vis) {\textbf{Visión genérica}\\cámara, texto, menús,\\barras de PS};
@@ -324,9 +323,9 @@ Autoencoders, aprendizaje adversarial & pre-entrenamiento del codificador; liga 
 \column{0.32\textwidth}
 \card{pkgreen}{Sin hacer trampa}{Hipótesis fijadas en \texttt{git} antes de correr. Juegos de DS y semillas nuevas como prueba nunca usada para diseñar.}
 \end{columns}
-\vspace{0.4cm}
-\centering\renewcommand{\arraystretch}{1.3}
-\begin{tabular}{lll}
+\vspace{0.25cm}
+\centering\small\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{lL{5.2cm}L{5.0cm}}
 \toprule
 \textbf{Tarea} & \textbf{Desde} & \textbf{Mide} \\
 \midrule
@@ -457,7 +456,7 @@ En vivo: \texttt{DEMO\_PIXEL.bat} (coincide fotograma a fotograma con el experim
 \end{frame}
 
 \begin{frame}{Resumen de hipótesis}
-\centering\renewcommand{\arraystretch}{1.3}
+\centering\small\renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lL{9cm}c}
 \toprule
 & \textbf{Pregunta} & \textbf{Veredicto} \\
@@ -509,6 +508,27 @@ E5 & La población evolutiva supera a un linaje con igual cómputo & \no \\
 \item Memoria: dos experimentos en paralelo hicieron fallar corridas (se repitieron).
 \end{itemize}
 \end{columns}
+\end{frame}
+
+\begin{frame}{Auditoría del propio benchmark}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\card{pkred}{Lo que sesgaba la comparación}{%
+\begin{itemize}
+\item En combates salvajes el puntaje contaba \textbf{combates por minuto}: premiaba la velocidad, no combatir bien.
+\item \emph{Siempre A} es determinista: sus 10 semillas son \textbf{una sola partida} repetida.
+\item En el rival de Rojo, \emph{siempre A} cae en una \textbf{trampa de menú}, no en un combate difícil.
+\end{itemize}}
+\column{0.46\textwidth}
+\card{pkgreen}{Qué se corrigió}{%
+\begin{itemize}
+\item Recompensa de combate sin castigo por tiempo y con penalización por perder un Pokémon.
+\item Reportar victorias sin término de tiempo y ritmo de botones por técnica.
+\item Pendiente: variar la aleatoriedad del juego entre semillas.
+\end{itemize}}
+\end{columns}
+\vspace{0.2cm}
+\centering\dlg[0.85\linewidth]{Sin el sesgo de velocidad, \emph{siempre A}, PPO y el agente de base de conocimiento quedan \textbf{estadísticamente empatados} en combate salvaje.}
 \end{frame}
 
 \begin{frame}{Próximos pasos}

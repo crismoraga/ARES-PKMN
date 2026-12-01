@@ -24,3 +24,4 @@ informe/*.fls
 informe/*.fdb_latexmk
 entrega/
 native/build_multi/
+informe/media/
