@@ -216,19 +216,17 @@ Sin scripts ni reglas del juego a mano & \no & \no & \yes & \yes \\
 \begin{tikzpicture}[>=Stealth, box/.style={draw, line width=1.5pt, rounded corners=4pt, fill=white, align=center, minimum height=1.3cm, font=\small}]
   \node[box, draw=pkdark, minimum width=2.6cm] (scr) {\textbf{Pantalla}\\RGB nativo};
   \node[box, draw=pkblue, right=0.8cm of scr, minimum width=3.2cm] (vis) {\textbf{Visión genérica}\\cámara, texto, menús,\\barras de PS};
-  \node[box, draw=pkred, right=1.0cm of vis, minimum width=3.6cm, yshift=1.7cm] (kb) {\textbf{Base de conocimiento}\\interfaz: qué hace\\cada botón (E7)};
-  \node[box, draw=pkblue, right=1.0cm of vis, minimum width=3.6cm] (cnn) {\textbf{Red CNN + PPO}\\explorar y combatir\\(E3, E4, combate)};
-  \node[box, draw=pkgreen, right=1.0cm of vis, minimum width=3.6cm, yshift=-1.7cm] (tr) {\textbf{Transformer}\\reglas de combate\\(E1, simulador)};
+  \node[box, draw=pkred, right=1.0cm of vis, minimum width=3.6cm, yshift=1.7cm] (kb) {\textbf{Base de conocimiento}\\interfaz: qué hace\\cada botón};
+  \node[box, draw=pkblue, right=1.0cm of vis, minimum width=3.6cm] (cnn) {\textbf{Red CNN + PPO}\\explorar y\\combatir};
+  \node[box, draw=pkgreen, right=1.0cm of vis, minimum width=3.6cm, yshift=-1.7cm] (tr) {\textbf{Transformer}\\reglas de combate\\(tipos, estadísticas)};
   \node[box, draw=pkdark, right=1.0cm of cnn, minimum width=2.4cm] (btn) {\textbf{Botones}};
-  \node[box, draw=pkgray, dashed, below=0.8cm of tr, minimum width=7cm] (ref) {\textbf{Árbitro (RAM)}: solo puntúa, el agente nunca lo ve};
   \draw[->, line width=1.8pt] (scr) -- (vis);
   \foreach \n in {kb,cnn,tr} {\draw[->, line width=1.8pt] (vis.east) -- (\n.west); \draw[->, line width=1.8pt] (\n.east) -- (btn.west);}
-  \draw[->, line width=1.2pt, dashed, pkgray] (btn.south) |- (ref.east);
   \node[draw=pkyellow!80!black, line width=1.5pt, fill=pkyellow!30, rounded corners, font=\small, above=0.25cm of kb] {se transfiere de juego en juego};
 \end{tikzpicture}}
 \vspace{0.1cm}
 
-\small Cada corrida se reproduce \textbf{bit a bit} desde su registro de botones (emulador determinista, reloj fijo).
+\small Cada partida queda grabada como su lista de botones y se puede \textbf{repetir exactamente}.
 \end{frame}
 
 \begin{frame}{Pieza 1 --- Base de conocimiento (la interfaz)}
@@ -254,10 +252,10 @@ Entra como una \textbf{creencia acotada}: vale como 6 intentos si es la misma co
 \column{0.5\textwidth}
 \card{pkblue}{CNN + PPO (desde píxeles)}{%
 4 pantallas en gris $84{\times}84$ $\rightarrow$ red convolucional $\rightarrow$ 9 botones.\\[3pt]
-\textbf{E3/E4}: aprende a explorar en GBA y sigue un currículo Rojo $\rightarrow$ Cristal $\rightarrow$ Esmeralda $\rightarrow$ Platino $\rightarrow$ Negro.\\[3pt]
+\textbf{Explorar}: aprende en GBA y sigue un currículo Rojo $\rightarrow$ Cristal $\rightarrow$ Esmeralda $\rightarrow$ Platino $\rightarrow$ Negro.\\[3pt]
 \textbf{Combate}: se ajusta con PPO premiando \emph{bajar la barra de PS rival}, vista en píxeles.}
 \column{0.46\textwidth}
-\card{pkgreen}{Transformer de combate (E1)}{%
+\card{pkgreen}{Transformer de combate}{%
 Cada Pokémon y cada ataque son \textbf{atributos} (tipos, estadísticas, PS, potencia), \textbf{sin nombres}.\\[3pt]
 Aprende \emph{reglas} (agua $>$ fuego) en vez de memorizar especies: sirve en generaciones que nunca vio.}
 \end{columns}
@@ -274,31 +272,31 @@ Aprende \emph{reglas} (agua $>$ fuego) en vez de memorizar especies: sirve en ge
 \end{tikzpicture}
 \vspace{0.4cm}
 
-\dlg[0.8\linewidth]{Computación evolutiva: selección por torneo, mutación de hiperparámetros, elitismo y fusión de la población (E5).}
+\dlg[0.8\linewidth]{Computación evolutiva: selección por torneo, mutación de hiperparámetros, elitismo y fusión de la población.}
 \end{frame}
 
 \begin{frame}{Qué se usa del curso}
-\centering\renewcommand{\arraystretch}{1.5}
-\begin{tabular}{L{5.4cm}L{8.6cm}}
-\toprule
-\textbf{Unidad IPD434} & \textbf{Dónde aparece} \\
-\midrule
-Redes neuronales, CNN & visión de píxeles de la política PPO \\
-Aprendizaje por refuerzo (DQN, PPO) & todos los agentes; DQN como línea base del curso \\
-Transformers y \textbf{transferencia} & Transformer de combate; currículo entre juegos; base de conocimiento \\
-Autoencoders, aprendizaje adversarial & pre-entrenamiento del codificador; liga de rivales \\
-\textbf{Computación evolutiva} & torneo, mutación, elitismo, fusión (E5) \\
-\bottomrule
-\end{tabular}
+\begin{columns}[T]
+\column{0.24\textwidth}
+\card{pkblue}{Redes neuronales}{CNN que ve la pantalla; Transformer de combate.}
+\column{0.24\textwidth}
+\card{pkred}{Aprendizaje por refuerzo}{PPO en todos los agentes; DQN del curso como comparación.}
+\column{0.24\textwidth}
+\card{pkgreen}{Transferencia}{De un juego al siguiente: currículo y base de conocimiento.}
+\column{0.24\textwidth}
+\card{pkyellow!80!black}{Computación evolutiva}{Torneo, mutación, elitismo y fusión de una población.}
+\end{columns}
+\vspace{0.6cm}
+\centering\dlg[0.8\linewidth]{\large Cuatro técnicas de soft computing trabajando juntas en un mismo agente.}
 \end{frame}
 
 \begin{frame}{Cómo se entrenó}
 \centering
 \begin{tikzpicture}[node distance=0.35cm, >=Stealth, s/.style={draw=pkdark, line width=1.3pt, rounded corners, fill=white, text width=2.9cm, align=center, minimum height=1.9cm, font=\small}]
-\node[s] (a) {\textbf{E1 combate}\\Transformer, PPO\\6 M decisiones};
-\node[s, right=of a] (b) {\textbf{E3/E4 explorar}\\CNN + PPO\\currículo de 5 juegos};
-\node[s, right=of b] (c) {\textbf{E7 interfaz}\\base de conocimiento\\8 juegos, 10 semillas};
-\node[s, right=of c, draw=pkred, line width=2pt] (d) {\textbf{Combate en cartucho}\\PPO en GPU\\300 mil pasos};
+\node[s] (a) {\textbf{1. Reglas de combate}\\Transformer\\6 M decisiones};
+\node[s, right=of a] (b) {\textbf{2. Explorar}\\CNN + PPO\\currículo de 5 juegos};
+\node[s, right=of b] (c) {\textbf{3. Interfaz}\\base de conocimiento\\8 juegos, 10 semillas};
+\node[s, right=of c, draw=pkred, line width=2pt] (d) {\textbf{4. Combatir en el juego}\\CNN + PPO en GPU\\300 mil pasos};
 \foreach \x/\y in {a/b,b/c,c/d} \draw[->, line width=2pt, pkred] (\x) -- (\y);
 \end{tikzpicture}
 \vspace{0.2cm}
@@ -317,7 +315,7 @@ Autoencoders, aprendizaje adversarial & pre-entrenamiento del codificador; liga 
 \begin{frame}{Un banco de prueba justo}
 \begin{columns}[T]
 \column{0.32\textwidth}
-\card{pkblue}{Mismas condiciones}{Mismo punto de partida, semilla, presupuesto y ritmo de botones para todas las técnicas. Árbitro externo.}
+\card{pkblue}{Mismas condiciones}{Mismo punto de partida, semilla, presupuesto y ritmo de botones para todas las técnicas. Medición automática.}
 \column{0.32\textwidth}
 \card{pkred}{Líneas base}{Azar, heurística \emph{siempre A}, PPO sin ajustar, DQN del curso, el mismo agente \emph{sin} conocimiento previo.}
 \column{0.32\textwidth}
@@ -351,27 +349,17 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiemp
 % ============================================================ DEMO
 \seccion{¡ARES-U usó DEMO!}{Demostración}{Mismo agente, misma semilla: sin y con lo aprendido antes}
 
-\begin{frame}{Demo: la saga completa en 3 minutos}
+\begin{frame}{Demo: ARES-U en acción}
 \begin{columns}[c]
 \column{0.62\textwidth}
 \centering
-\movie[width=\linewidth, height=0.5625\linewidth, poster, showcontrols, externalviewer]{\includegraphics[width=\linewidth]{figs/demo_tour.png}}{media/gira_saga.mp4}
+\href{run:media/destacados.mp4}{\includegraphics[width=\linewidth]{figs/demo_highlights.png}}
 \column{0.36\textwidth}
-\dlg{\textbf{Izquierda}: sin conocimiento previo.\\\textbf{Derecha}: con lo aprendido en los juegos anteriores (\emph{nunca jugó el de la pantalla}).}
-\vspace{0.2cm}
+\dlg{Combates ganados por la red de ARES-U en Rojo, Rojo Fuego y Negro, y la carrera de transferencia en Esmeralda.}
+\vspace{0.3cm}
 
-\small Rojo $\rightarrow$ Negro 2, x50. Clic en la imagen para reproducir.\\[2pt]
-En vivo: \texttt{DEMO\_PIXEL.bat} (coincide fotograma a fotograma con el experimento).
-\end{columns}
-\end{frame}
-
-\begin{frame}{Demo: combate desde un punto de control}
-\begin{columns}[c]
-\column{0.62\textwidth}
-\centering
-\IfFileExists{media/combates.mp4}{\movie[width=\linewidth, height=0.5625\linewidth, poster, showcontrols, externalviewer]{\includegraphics[width=\linewidth]{figs/demo_battles.png}}{media/combates.mp4}}{\figgen{shot_rojo_battle.png}{0.7\linewidth}}
-\column{0.36\textwidth}
-\dlg{Cuatro técnicas desde la \textbf{misma partida guardada} (primer Pokémon ya en el equipo): siempre A, PPO sin ajustar, \textbf{PPO entrenado para combatir} y el agente de base de conocimiento.}
+\centering\large\href{run:media/destacados.mp4}{\textcolor{pkblue}{\textbf{$\blacktriangleright$ Ver video (2:30)}}}\\[0.3cm]
+\href{run:media/gira_saga.mp4}{\textcolor{pkblue}{\textbf{$\blacktriangleright$ Gira por los 8 juegos (3:00)}}}
 \end{columns}
 \end{frame}
 
@@ -469,7 +457,7 @@ H7 & Fusionar 7 juegos aprendidos por separado ayuda & \no \\
 H8 & Lo heredado mejora la exploración del mundo & \no\ (la empeora) \\
 H9 & Una segunda vuelta por la saga mejora a la primera & \no \\
 T3 & La red de combate entrenada mejora en juegos vistos / no vistos / DS no vista & \yes\ / \no\ / \no \\
-E5 & La población evolutiva supera a un linaje con igual cómputo & \no \\
+Ev. & La población evolutiva supera a un linaje con igual cómputo & \no \\
 \bottomrule
 \end{tabular}
 \end{frame}
@@ -498,13 +486,13 @@ E5 & La población evolutiva supera a un linaje con igual cómputo & \no \\
 \begin{itemize}
 \item \textbf{No termina juegos} ni llega solo a gimnasios: el combate se mide desde puntos de control.
 \item La red de combate \textbf{se especializa} en los juegos de entrenamiento.
-\item El Transformer de E1 corre en \textbf{simulador}: falta leer el combate desde la pantalla.
+\item El Transformer de combate corre en \textbf{simulador}: falta leer el combate desde la pantalla.
 \item Platino: el tutorial inicial bloquea al agente.
 \end{itemize}
 \column{0.46\textwidth}
 \begin{itemize}
 \item DS es lento de emular (${\sim}150$ cuadros/s): menos semillas y presupuesto.
-\item Medir también falla: el detector de victoria por píxeles coincide con el árbitro solo $\sim$50\% $\rightarrow$ no se usó como métrica.
+\item Medir también falla: el detector de victoria por píxeles coincide con la medición automática solo $\sim$50\% $\rightarrow$ no se usó como métrica.
 \item Memoria: dos experimentos en paralelo hicieron fallar corridas (se repitieron).
 \end{itemize}
 \end{columns}
@@ -534,7 +522,7 @@ E5 & La población evolutiva supera a un linaje con igual cómputo & \no \\
 \begin{frame}{Próximos pasos}
 \centering
 \begin{tikzpicture}[node distance=0.5cm, s/.style={draw=pkblue, line width=1.8pt, rounded corners, fill=white, text width=4cm, align=center, minimum height=2.2cm, font=\small}]
-\node[s] (a) {\textbf{Leer el combate desde la pantalla}\\y usar el Transformer de E1 en el cartucho};
+\node[s] (a) {\textbf{Leer el combate desde la pantalla}\\y usar el Transformer de combate en el juego};
 \node[s, right=of a] (b) {\textbf{Entrenar con más juegos}\\para que la red de combate generalice};
 \node[s, right=of b] (c) {\textbf{Creencia con confianza creciente}\\cuando varios juegos coinciden};
 \end{tikzpicture}
@@ -572,6 +560,22 @@ E5 & La población evolutiva supera a un linaje con igual cómputo & \no \\
 \end{frame}
 
 % ============================================================ ANEXO
+\begin{frame}{Anexo --- Los experimentos}
+\centering\small\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{lL{12cm}}
+\toprule
+E1 & Reglas de combate: Transformer entrenado con especies de Gen 1, probado en Gen 2 y 3 \\
+E2 & Exploración desde píxeles en Esmeralda (piloto) \\
+E3 & Exploración: la red de GBA probada en otras consolas sin reentrenar \\
+E4 & Currículo de exploración Rojo $\rightarrow$ Cristal $\rightarrow$ Esmeralda $\rightarrow$ Platino $\rightarrow$ Negro \\
+E5 & Evolución de la población (torneo, fusión, herencia) \\
+E6 & Premio por ``cambiar de lugar'' (fundido a negro) \\
+E7 & Base de conocimiento de la interfaz (T1 encendido $\rightarrow$ mundo, T2 exploración) \\
+T3 & Combate desde puntos de control: CP-A salvaje, CP-B entrenador o rival \\
+\bottomrule
+\end{tabular}
+\end{frame}
+
 \begin{frame}{Anexo --- Tablero de veredictos (1/4)}
 \centering\scriptsize\renewcommand{\arraystretch}{1.05}\inputgen{tab_score_a.tex}
 \end{frame}
