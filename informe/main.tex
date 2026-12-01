@@ -81,7 +81,7 @@ El agente recibe solo fotogramas RGB a resolución nativa (en NDS, ambas pantall
 \textbf{Hardware}: Ryzen~7 5700X3D, 24\,GB, RX~6700~XT (DirectML).
 
 \textbf{Cuándo está bien.} Combate: puntaje $=$ (victorias $+$ empates/2)/combates frente a Greedy en combates de test nunca usados para elegir; bien si $p_{\mathrm{Holm}}<0.05$ pareado. Exploración: pantallas únicas normalizadas (0 = azar, 1 = desde cero); bien si el IC95\% (bootstrap jerárquico) queda sobre 0 al llegar o sobre 1 tras entrenar. La métrica se valida contra la RAM, la selección con la correlación validación--test y los hallazgos repitiéndolos en datos nuevos (Tabla~\ref{tab:score}).
-\textbf{T3, combate desde puntos de control.} Partidas guardadas con el primer Pokémon ya en el equipo: CP-A, combate salvaje y luego juego libre (Rojo, Cristal, R.~Fuego, Esmeralda, Platino); CP-B, combate contra entrenador o rival, del que no se puede huir (Rojo, Cristal, R.~Fuego con 3 medallas, Negro). Cinco técnicas con el mismo estado, semilla y límite (24k fotogramas; 16k en DS): azar, heurística \emph{siempre A}, la política PPO de E4 sin reentrenar, y el agente E7 (recompensa extra: bajar la barra de PS rival, vista en píxeles) sin KB y con la KB que dejaron sus combates en los puntos anteriores. Primarias fijadas antes (commit \texttt{b040b80}): en CP-B ganar (terminar sin derrota total) y en cuánto tiempo; en CP-A, combates superados; Elo por duelos por episodio.
+\textbf{T3, combate desde puntos de control.} Partidas guardadas con el primer Pokémon ya en el equipo: CP-A, combate salvaje y luego juego libre (Rojo, Cristal, R.~Fuego, Esmeralda, Platino); CP-B, combate contra entrenador o rival, del que no se puede huir (Rojo, Cristal, R.~Fuego con 3 medallas, Negro). Cinco técnicas con el mismo estado, semilla y límite (24k fotogramas; 16k en DS): azar, heurística \emph{siempre A}, la política PPO de E4 sin reentrenar, esa política ajustada para combatir (PPO, recompensa = caída de las barras de PS; sin Esmeralda, Platino ni Negro), y el agente E7 (recompensa extra: bajar la barra de PS rival, vista en píxeles) sin KB y con la KB que dejaron sus combates en los puntos anteriores. Primarias fijadas antes (commit \texttt{b040b80}): en CP-B ganar (terminar sin derrota total) y en cuánto tiempo; en CP-A, combates superados; Elo por duelos por episodio.
 
 \begin{table*}[t]
 \caption{Tablero de veredictos (generado por \texttt{scripts/ares\_u\_scorecard.py}). Criterios fijados antes de ver los resultados de test. $\checkmark$: se cumple; $\times$: no se cumple; parcial: en $k$ de $n$ juegos. $p_H$: $p$ con Holm.}
@@ -114,7 +114,6 @@ El agente recibe solo fotogramas RGB a resolución nativa (en NDS, ambas pantall
 \resizebox{\columnwidth}{!}{\inputgen{tab_t3.tex}}
 \end{table}
 
-\textbf{E5-exploración.} La propuesta unificada alcanza \val{EfiveNavCristalNorm} en Cristal y \val{EfiveNavEmeraldNorm} en Esmeralda e iguala o supera a la mejor propuesta individual en \val{EfiveNavUnifiedgebest} de \val{EfiveNavGenerations} generaciones.
 
 \begin{figure*}[t]
 \centering

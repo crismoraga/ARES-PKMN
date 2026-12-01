@@ -486,7 +486,11 @@ def cmd_report(args: argparse.Namespace) -> int:
             f"el equipo en vez de atacar (la variante 0.5 lo pone a prueba). Con la KB de puntos anteriores mejora en {short('empty|chain')} (no significativo). "
             f"El detector de victoria por píxeles coincide con la regla RAM solo en "
             f"{summary.get('gauge_agreement', [0, 0])[0]}/{summary.get('gauge_agreement', [0, 0])[1]} combates: por eso "
-            f"no se usó como métrica primaria.")
+            f"no se usó como métrica primaria. Ajustada con PPO desde píxeles en seis puntos (GPU, $3\\cdot10^5$ pasos), "
+            f"la misma red mejora en los puntos de entrenamiento ({short('ppo|ppo_ft|vistos')}) y gana el rival de Rojo "
+            f"6 de 10 veces, pero no en puntos de juegos no usados ({short('ppo|ppo_ft|no vistos')}): se especializa. "
+            f"Una auditoría posterior mostró que en CP-A la métrica premia la velocidad (combates por minuto) y que "
+            f"\\emph{{siempre A}} es determinista; sin el término de tiempo, las técnicas salvo el azar no se distinguen.")
     (gen / f"{OUT.name}_reading_report.tex").write_text(para + "\n", encoding="utf-8")
     text = "\n".join(lines) + "\n"
     (OUT / "report.md").write_text(text, encoding="utf-8")

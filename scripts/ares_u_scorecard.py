@@ -499,8 +499,9 @@ def main() -> None:
     (generated / "tab_score.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")
     compact = ["\\begin{tabular}{@{}cL{0.47\\textwidth}L{0.45\\textwidth}@{}}", "\\toprule",
                " & Pregunta (experimento; criterio fijado antes de correr) & Resultado \\\\", "\\midrule"]
+    secondary = ("¿Una señal de píxeles", "¿Y si esa señal", "¿Ese hallazgo se replica", "¿La selección elige")
     compact += [f"{SYMBOL[r['verdict']]} & {r['question']} ({r['source']}; {r['criterion']}) & {r['result']} \\\\"
-                for r in rows]
+                for r in rows if not r["question"].startswith(secondary)]  # full table: tab_score.tex / repository
     compact += ["\\bottomrule", "\\end{tabular}"]
     (generated / "tab_score_compact.tex").write_text("\n".join(compact) + "\n", encoding="utf-8")
     per = 8  # slides: verdict, question and result only, 7 rows per table (two tables per slide)
