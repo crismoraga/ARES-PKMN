@@ -290,22 +290,35 @@ Aprende \emph{reglas} (agua $>$ fuego) en vez de memorizar especies: sirve en ge
 \centering\dlg[0.8\linewidth]{\large Cuatro técnicas de soft computing trabajando juntas en un mismo agente.}
 \end{frame}
 
-\begin{frame}{Cómo se entrenó}
-\centering
-\begin{tikzpicture}[node distance=0.35cm, >=Stealth, s/.style={draw=pkdark, line width=1.3pt, rounded corners, fill=white, text width=2.9cm, align=center, minimum height=1.9cm, font=\small}]
-\node[s] (a) {\textbf{1. Reglas de combate}\\Transformer\\6 M decisiones};
-\node[s, right=of a] (b) {\textbf{2. Explorar}\\CNN + PPO\\currículo de 5 juegos};
-\node[s, right=of b] (c) {\textbf{3. Interfaz}\\base de conocimiento\\8 juegos, 10 semillas};
-\node[s, right=of c, draw=pkred, line width=2pt] (d) {\textbf{4. Combatir en el juego}\\CNN + PPO en GPU\\300 mil pasos};
-\foreach \x/\y in {a/b,b/c,c/d} \draw[->, line width=2pt, pkred] (\x) -- (\y);
-\end{tikzpicture}
-\vspace{0.2cm}
+\begin{frame}{Cómo se entrenó: cuatro etapas}
+\centering\footnotesize\renewcommand{\arraystretch}{1.2}\setlength{\tabcolsep}{4pt}
+\begin{tabular}{L{2.4cm}L{2.2cm}L{3.4cm}L{3.3cm}L{2.1cm}}
+\toprule
+\textbf{Etapa} & \textbf{Modelo} & \textbf{Qué ve y qué premia} & \textbf{Datos} & \textbf{Costo} \\
+\midrule
+\textcolor{pkgreen}{\textbf{1. Reglas de combate}} & Transformer + PPO & atributos de cada Pokémon y ataque; premio = ganar & combates contra sí mismo y una liga de rivales, solo especies Gen 1 & 6 millones de decisiones \\
+\textcolor{pkblue}{\textbf{2. Explorar}} & CNN + PPO & pantalla en gris; premio = ver pantallas nuevas & GBA, luego Rojo $\rightarrow$ Cristal $\rightarrow$ Esmeralda $\rightarrow$ Platino $\rightarrow$ Negro & 30 mil pasos por juego \\
+\textcolor{pkred}{\textbf{3. Interfaz}} & base de conocimiento & pantalla; anota qué hizo cada botón & 8 juegos en cadena, 10 semillas & minutos por juego \\
+\textcolor{pkblue}{\textbf{4. Combatir en el juego}} & la CNN de la etapa 2 + PPO & pantalla; premio = bajar la barra de PS rival, castigo = perder PS propios & partidas guardadas con el primer Pokémon (Rojo, Cristal, R.\ Fuego) & 300 mil pasos, 90 min en GPU \\
+\bottomrule
+\end{tabular}
+\end{frame}
 
+\begin{frame}{Cómo se entrenó: la red de combate en el juego}
 \begin{columns}[c]
-\column{0.52\textwidth}
+\column{0.5\textwidth}
+\centering
+\begin{tikzpicture}[>=Stealth, node distance=0.28cm, b/.style={draw, line width=1.5pt, rounded corners=4pt, fill=white, align=center, text width=5.6cm, inner sep=4pt, font=\small}]
+\node[b, draw=pkdark] (e) {\textbf{1.} 14 juegos en paralelo desde partidas guardadas};
+\node[b, draw=pkblue, below=of e] (o) {\textbf{2.} Observa 4 pantallas en gris $84{\times}84$};
+\node[b, draw=pkred, below=of o] (n) {\textbf{3.} La red CNN elige uno de 9 botones};
+\node[b, draw=pkgreen, below=of n] (r) {\textbf{4.} Recompensa: barra rival baja $+$, barra propia baja $-$};
+\node[b, draw=pkyellow!80!black, below=of r] (u) {\textbf{5.} PPO en la GPU ajusta la red y se repite};
+\foreach \a/\b in {e/o,o/n,n/r,r/u} \draw[->, line width=1.6pt] (\a) -- (\b);
+\end{tikzpicture}
+\column{0.46\textwidth}
 \figgen{s_train_damage.png}{\textwidth}
-\column{0.44\textwidth}
-\dlg{Entrenamiento del combate (14 juegos en paralelo, GPU): el daño infligido por episodio sube de $\sim$0,6 a $\sim$2 solo mirando las barras de PS.}
+\small Parte de la red que ya exploraba 5 juegos (transferencia). En 90 minutos el daño infligido por episodio sube de $\sim$0,6 a $\sim$2.
 \end{columns}
 \end{frame}
 
@@ -334,15 +347,18 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiemp
 \end{tabular}
 \end{frame}
 
-\begin{frame}{Hipótesis}
-\centering
-\begin{tabular}{C{4.1cm}C{4.1cm}C{4.1cm}}
-\dlg[4.1cm]{\textbf{H1} El combate aprendido en Gen 1 vale en especies de Gen 3 nunca vistas.} &
-\dlg[4.1cm]{\textbf{H3} Atributos superan al DQN del curso en generaciones nuevas.} &
-\dlg[4.1cm]{\textbf{H5} Lo aprendido en juegos anteriores acelera el siguiente.} \\[0.3cm]
-\dlg[4.1cm]{\textbf{H6} También en DS, nunca usados para diseñar.} &
-\dlg[4.1cm]{\textbf{H8} Lo heredado mejora la exploración del mundo.} &
-\dlg[4.1cm]{\textbf{T3} Entrenar la red de combate mejora, también en juegos no vistos.} \\
+\begin{frame}{Hipótesis (fijadas antes de correr)}
+\centering\small
+\begin{tabular}{C{4.2cm}C{4.2cm}C{4.2cm}}
+\dlg[4.2cm]{\textbf{H1} El combate aprendido en Gen 1 sirve con especies de Gen 3 nunca vistas.} &
+\dlg[4.2cm]{\textbf{H2} Describir por atributos supera al DQN del curso.} &
+\dlg[4.2cm]{\textbf{H3} Lo aprendido en juegos anteriores acelera el siguiente.} \\[0.15cm]
+\dlg[4.2cm]{\textbf{H4} También en DS, nunca usados para diseñar.} &
+\dlg[4.2cm]{\textbf{H5} Fusionar 7 juegos aprendidos por separado también ayuda.} &
+\dlg[4.2cm]{\textbf{H6} Lo heredado mejora la exploración del mundo.} \\[0.15cm]
+\dlg[4.2cm]{\textbf{H7} Una segunda vuelta por la saga mejora a la primera.} &
+\dlg[4.2cm]{\textbf{H8} Entrenar la red para combatir mejora, también en juegos no vistos.} &
+\dlg[4.2cm]{\textbf{H9} Una población que evoluciona supera a un solo modelo con igual cómputo.} \\
 \end{tabular}
 \end{frame}
 
@@ -366,14 +382,14 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiemp
 % ============================================================ RESULTADOS
 \seccion{¡Los RESULTADOS son súper eficaces!}{Resultados}{Benchmarks, métricas y comparativas}
 
-\begin{frame}{Combate: reglas que sirven en otra generación (H1, H3)}
+\begin{frame}{Combate: reglas que sirven en otra generación (H1, H2)}
 \begin{columns}[c]
 \column{0.56\textwidth}
 \figgen{s_combat_gen3.png}{\textwidth}
 \column{0.4\textwidth}
 \centering\bignum{pkred}{\val{EonePpoGreedyGenThree}}\\
 \small puntaje del Transformer contra Greedy en Gen 3 \textbf{nunca vista}\\[0.3cm]
-\dlg{H1 \yes\ ($p_{\text{Holm}}=\val{EoneHOneGenThreeP}$)\\ H3 \yes\ supera al DQN del curso.}
+\dlg{H1 \yes\ ($p_{\text{Holm}}=\val{EoneHOneGenThreeP}$)\\ H2 \yes\ supera al DQN del curso.}
 \end{columns}
 \end{frame}
 
@@ -388,18 +404,18 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiemp
 \end{columns}
 \end{frame}
 
-\begin{frame}{Interfaz: lo aprendido acelera el juego siguiente (H5, H6)}
+\begin{frame}{Interfaz: lo aprendido acelera el juego siguiente (H3, H4)}
 \begin{columns}[c]
 \column{0.62\textwidth}
 \figgen{s_interface.png}{\textwidth}
 \column{0.35\textwidth}
 \centering\bignum{pkgreen}{$-12\%$}\\
 \small tiempo hasta caminar en el mundo\\(\val{PxChainBetter} pares más rápidos, \val{PxChainWorse} más lentos; $p=\val{PxChainP}$)\\[0.25cm]
-\dlg{H5 \yes\quad H6 \yes\ en DS no vistos ($p=\val{PxChainDsP}$).}
+\dlg{H3 \yes\quad H4 \yes\ en DS no vistos ($p=\val{PxChainDsP}$).}
 \end{columns}
 \end{frame}
 
-\begin{frame}{Cómo se transfiere importa}
+\begin{frame}{Cómo se transfiere importa (H5)}
 \begin{columns}[c]
 \column{0.5\textwidth}
 \figgen{s_naive.png}{\textwidth}
@@ -431,33 +447,34 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiemp
 \dlg[0.85\linewidth]{CP-B: combates contra entrenadores ganados y segundos de juego hasta ganar. CP-A: combates salvajes superados y capturas por episodio. Elo: duelos entre técnicas en el mismo punto y semilla.}
 \end{frame}
 
-\begin{frame}{Entrenar la red: ¿generaliza a juegos no vistos?}
-\begin{columns}[c]
-\column{0.62\textwidth}
-\figgen{s_ppo_ft.png}{\textwidth}
-\column{0.36\textwidth}
-\dlg{En los puntos de \textbf{entrenamiento} mejora claramente (37 vs 8 pares, $p<10^{-4}$) y es la mejor técnica (Elo 1606).}
-\vspace{0.2cm}
+\begin{frame}{Entrenar la red: ¿generaliza a juegos no vistos? (H8)}
+\centering
+\figgen{s_ppo_ft.png}{0.62\textwidth}
+\vspace{0.1cm}
 
-\dlg{En juegos \textbf{no vistos} no mejora (7 vs 13, n.s.). Una \textbf{2.ª ronda} con más juegos mejora aún más lo visto (40 vs 0 pares) pero \textbf{empeora en la DS no vista} (2 vs 10, $p=0.04$): se especializa en GB/GBA.}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\dlg{\small\textbf{Juegos de entrenamiento}: mejora claramente (37 vs 8 pares, $p<10^{-4}$); es la mejor técnica (Elo 1606).}
+\column{0.48\textwidth}
+\dlg{\small\textbf{Juegos no vistos}: no mejora (7 vs 13). Con más entrenamiento mejora lo visto pero empeora en la DS: se especializa.}
 \end{columns}
 \end{frame}
 
 \begin{frame}{Resumen de hipótesis}
-\centering\small\renewcommand{\arraystretch}{1.12}
-\begin{tabular}{lL{9cm}c}
+\centering\small\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{lL{9.4cm}c}
 \toprule
-& \textbf{Pregunta} & \textbf{Veredicto} \\
+& \textbf{Hipótesis} & \textbf{Veredicto} \\
 \midrule
-H1 & Combate aprendido en Gen 1 sirve en Gen 3 nunca vista & \yes \\
-H3 & Atributos superan al DQN del curso & \yes \\
-H5 & Lo aprendido antes acelera la interfaz del juego siguiente & \yes \\
-H6 & También en DS, nunca usados para diseñar & \yes \\
-H7 & Fusionar 7 juegos aprendidos por separado ayuda & \no \\
-H8 & Lo heredado mejora la exploración del mundo & \no\ (la empeora) \\
-H9 & Una segunda vuelta por la saga mejora a la primera & \no \\
-T3 & La red de combate entrenada mejora en juegos vistos / no vistos / DS no vista & \yes\ / \no\ / \no \\
-Ev. & La población evolutiva supera a un linaje con igual cómputo & \no \\
+H1 & El combate aprendido en Gen 1 sirve con especies de Gen 3 nunca vistas & \yes \\
+H2 & Describir por atributos supera al DQN del curso & \yes \\
+H3 & Lo aprendido en juegos anteriores acelera el siguiente & \yes \\
+H4 & También en DS, nunca usados para diseñar & \yes \\
+H5 & Fusionar 7 juegos aprendidos por separado también ayuda & \no \\
+H6 & Lo heredado mejora la exploración del mundo & \no\ (la empeora) \\
+H7 & Una segunda vuelta por la saga mejora a la primera & \no \\
+H8 & Entrenar la red para combatir mejora (juegos vistos / no vistos) & \yes\ / \no \\
+H9 & Una población que evoluciona supera a un solo modelo con igual cómputo & \no \\
 \bottomrule
 \end{tabular}
 \end{frame}
@@ -499,6 +516,7 @@ Ev. & La población evolutiva supera a un linaje con igual cómputo & \no \\
 \end{frame}
 
 \begin{frame}{Auditoría del propio benchmark}
+\small
 \begin{columns}[T]
 \column{0.5\textwidth}
 \card{pkred}{Lo que sesgaba la comparación}{%
@@ -512,11 +530,9 @@ Ev. & La población evolutiva supera a un linaje con igual cómputo & \no \\
 \begin{itemize}
 \item Recompensa de combate sin castigo por tiempo y con penalización por perder un Pokémon.
 \item Reportar victorias sin término de tiempo y ritmo de botones por técnica.
-\item Pendiente: variar la aleatoriedad del juego entre semillas.
+\item Sin el sesgo de velocidad, siempre A, PPO y el agente de base de conocimiento quedan \textbf{empatados} en combate salvaje.
 \end{itemize}}
 \end{columns}
-\vspace{0.2cm}
-\centering\dlg[0.85\linewidth]{Sin el sesgo de velocidad, \emph{siempre A}, PPO y el agente de base de conocimiento quedan \textbf{estadísticamente empatados} en combate salvaje.}
 \end{frame}
 
 \begin{frame}{Próximos pasos}
