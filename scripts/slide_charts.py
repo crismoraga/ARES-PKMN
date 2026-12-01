@@ -131,7 +131,7 @@ def t3_hard_easy() -> None:
 def training_curve() -> None:
     rows = [json.loads(x) for x in (ROOT / "artifacts/pixel/battle_ppo/metrics.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
     st = np.array([r["steps"] for r in rows]) / 1e3
-    for key, title, color, name in (("ep_damage", "Daño infligido por episodio", RED, "s_train_damage.png"),
+    for key, title, color, name in (("ep_damage", "Rivales derrotados por episodio (1 = una barra de PS)", RED, "s_train_damage.png"),
                                     ("ep_wins", "Rivales debilitados por episodio", BLUE, "s_train_wins.png")):
         y = np.array([np.nan if r.get(key) is None else r[key] for r in rows], dtype=float)
         k = 8

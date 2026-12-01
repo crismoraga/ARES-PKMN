@@ -240,7 +240,7 @@ Sin scripts ni reglas del juego a mano & \no & \no & \yes & \yes \\
 \end{itemize}}
 \column{0.46\textwidth}
 \card{pkblue}{Cómo la reutiliza}{%
-Entra como una \textbf{creencia acotada}: vale como 6 intentos si es la misma consola y 2 si es otra; en el juego nuevo \textbf{se vuelve a probar todo} y la evidencia nueva manda.}
+Entra como una \textbf{creencia acotada}: lo aprendido antes pesa como si se hubiera probado solo 6 veces (misma consola) o 2 (otra consola), así unas pocas pruebas en el juego nuevo bastan para corregirlo; en el juego nuevo \textbf{se vuelve a probar todo} y la evidencia nueva manda.}
 \vspace{0.3cm}
 
 \dlg{Copiarla entera: \textbf{63\% más lento}. Acotada: \textbf{12\% más rápido}.}
@@ -318,7 +318,8 @@ Aprende \emph{reglas} (agua $>$ fuego) en vez de memorizar especies: sirve en ge
 \end{tikzpicture}
 \column{0.46\textwidth}
 \figgen{s_train_damage.png}{\textwidth}
-\small Parte de la red que ya exploraba 5 juegos (transferencia). En 90 minutos el daño infligido por episodio sube de $\sim$0,6 a $\sim$2.
+\footnotesize Parte de la red que ya exploraba 5 juegos.\\[2pt]
+\textbf{Eje vertical}: cuánto baja la barra de PS rival en un episodio de $\sim$100 s; \textbf{1 = un Pokémon rival derrotado}. Pasa de $\sim$0,6 a $\sim$2: de media barra a dos rivales por episodio.
 \end{columns}
 \end{frame}
 
@@ -342,7 +343,7 @@ Aprende \emph{reglas} (agua $>$ fuego) en vez de memorizar especies: sirve en ge
 \midrule
 T1 interfaz & encendido & tiempo hasta caminar en el mundo \\
 T2 exploración & primer pueblo & casillas distintas visitadas \\
-T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiempo, Elo \\
+T3 combate & \textbf{punto de control con el primer Pokémon} & combates ganados, tiempo hasta ganar, Elo \\
 \bottomrule
 \end{tabular}
 \end{frame}
@@ -382,13 +383,28 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiemp
 % ============================================================ RESULTADOS
 \seccion{¡Los RESULTADOS son súper eficaces!}{Resultados}{Benchmarks, métricas y comparativas}
 
+\begin{frame}{Cómo leer los resultados}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\card{pkblue}{Partida}{Un juego con una semilla (la semilla fija las decisiones al azar). Comparamos la misma partida con y sin la mejora: ``mejor en 41 de 70'' cuenta partidas.}
+\vspace{0.15cm}
+
+\card{pkred}{Valor $p$}{Probabilidad de ver una diferencia así por pura suerte. $p<0{,}05$: la diferencia es real (no casualidad).}
+\column{0.48\textwidth}
+\card{pkgreen}{Contra Greedy}{Greedy es una heurística que siempre usa el ataque que más daño hace. Puntaje = fracción de combates ganados contra ella; 0,5 = empate.}
+\vspace{0.15cm}
+
+\card{pkyellow!80!black}{Elo}{Como en ajedrez: cada técnica ``juega'' contra las otras en la misma partida; gana quien logra más. Más alto = mejor.}
+\end{columns}
+\end{frame}
+
 \begin{frame}{Combate: reglas que sirven en otra generación (H1, H2)}
 \begin{columns}[c]
 \column{0.56\textwidth}
 \figgen{s_combat_gen3.png}{\textwidth}
 \column{0.4\textwidth}
 \centering\bignum{pkred}{\val{EonePpoGreedyGenThree}}\\
-\small puntaje del Transformer contra Greedy en Gen 3 \textbf{nunca vista}\\[0.3cm]
+\small fracción de combates ganados por el Transformer contra la heurística Greedy (0,5 = empate), con especies de Gen 3 \textbf{nunca vistas}\\[0.3cm]
 \dlg{H1 \yes\ ($p_{\text{Holm}}=\val{EoneHOneGenThreeP}$)\\ H2 \yes\ supera al DQN del curso.}
 \end{columns}
 \end{frame}
@@ -410,7 +426,7 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiemp
 \figgen{s_interface.png}{\textwidth}
 \column{0.35\textwidth}
 \centering\bignum{pkgreen}{$-12\%$}\\
-\small tiempo hasta caminar en el mundo\\(\val{PxChainBetter} pares más rápidos, \val{PxChainWorse} más lentos; $p=\val{PxChainP}$)\\[0.25cm]
+\small menos tiempo hasta caminar en el mundo (mediana)\\de 70 partidas: \val{PxChainBetter} más rápidas, \val{PxChainWorse} más lentas ($p=\val{PxChainP}$)\\[0.25cm]
 \dlg{H3 \yes\quad H4 \yes\ en DS no vistos ($p=\val{PxChainDsP}$).}
 \end{columns}
 \end{frame}
@@ -444,7 +460,7 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiemp
 \resizebox{0.85\textwidth}{!}{\inputgen{tab_t3.tex}}
 \vspace{0.3cm}
 
-\dlg[0.85\linewidth]{CP-B: combates contra entrenadores ganados y segundos de juego hasta ganar. CP-A: combates salvajes superados y capturas por episodio. Elo: duelos entre técnicas en el mismo punto y semilla.}
+\dlg[0.85\linewidth]{\small\textbf{CP-B ganados}: combates contra entrenador o rival ganados, de 40 (4 puntos $\times$ 10 semillas). \textbf{s hasta ganar}: segundos de juego (mediana). \textbf{CP-A superados}: combates salvajes terminados sin perder, por episodio de 6,7 min. \textbf{Elo}: puntaje tipo ajedrez a partir de duelos entre técnicas en la misma partida; más alto = gana más duelos.}
 \end{frame}
 
 \begin{frame}{Entrenar la red: ¿generaliza a juegos no vistos? (H8)}
@@ -454,9 +470,9 @@ T3 combate & \textbf{punto de control con el primer Pokémon} & victorias, tiemp
 
 \begin{columns}[T]
 \column{0.48\textwidth}
-\dlg{\small\textbf{Juegos de entrenamiento}: mejora claramente (37 vs 8 pares, $p<10^{-4}$); es la mejor técnica (Elo 1606).}
+\dlg{\small\textbf{Juegos de entrenamiento}: de 60 partidas, mejor en 37 y peor en 8 que la red sin entrenar ($p<10^{-4}$); es la mejor técnica (Elo 1606).}
 \column{0.48\textwidth}
-\dlg{\small\textbf{Juegos no vistos}: no mejora (7 vs 13). Con más entrenamiento mejora lo visto pero empeora en la DS: se especializa.}
+\dlg{\small\textbf{Juegos no vistos}: de 30 partidas, mejor en 7 y peor en 13 (no significativo). Con más entrenamiento mejora lo visto pero empeora en la DS: se especializa.}
 \end{columns}
 \end{frame}
 
@@ -521,7 +537,7 @@ H9 & Una población que evoluciona supera a un solo modelo con igual cómputo & 
 \column{0.5\textwidth}
 \card{pkred}{Lo que sesgaba la comparación}{%
 \begin{itemize}
-\item En combates salvajes el puntaje contaba \textbf{combates por minuto}: premiaba la velocidad, no combatir bien.
+\item \textbf{Sesgo de velocidad}: en combates salvajes se contaban los combates terminados en 6,7 min. Quien aprieta más rápido o huye suma más, aunque no combata mejor.
 \item \emph{Siempre A} es determinista: sus 10 semillas son \textbf{una sola partida} repetida.
 \item En el rival de Rojo, \emph{siempre A} cae en una \textbf{trampa de menú}, no en un combate difícil.
 \end{itemize}}
@@ -530,7 +546,7 @@ H9 & Una población que evoluciona supera a un solo modelo con igual cómputo & 
 \begin{itemize}
 \item Recompensa de combate sin castigo por tiempo y con penalización por perder un Pokémon.
 \item Reportar victorias sin término de tiempo y ritmo de botones por técnica.
-\item Sin el sesgo de velocidad, siempre A, PPO y el agente de base de conocimiento quedan \textbf{empatados} en combate salvaje.
+\item Midiendo por decisión y no por minuto, siempre A, PPO y el agente de base de conocimiento quedan \textbf{empatados} en combate salvaje.
 \end{itemize}}
 \end{columns}
 \end{frame}
