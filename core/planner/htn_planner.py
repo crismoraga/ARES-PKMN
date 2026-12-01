@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -21,8 +21,22 @@ from core.navigation.source_data import ROOT, MapKey, SourceMapCatalog, load_map
 from core.navigation.constrained_astar import GbaConstrainedAStar, Matrix
 from core.navigation.puzzles import plan_sootopolis_ice_commands, plan_strength_commands
 from core.navigation.warp_topology import HierarchicalWarpGraph
-from core.planner.readiness import LOW_PP_FRACTION, CampaignPreparationPolicy, best_attack_pp
-from core.shopping import read_money, shopping_need
+from core.pc_storage import stored_pokemon, stored_species
+from core.pc_swap import choose_deposit, hm_item_for_move, hm_items_for_moves, party_can_learn, select_pc_candidate
+from core.planner.readiness import FAR_RESTORE_CAVE_MAPS, FAR_RESTORE_TRIP, LOW_PP_FRACTION, CampaignPreparationPolicy, best_attack_pp
+from core.shopping import healing_stock, read_money, shopping_need
+
+
+def training_trapped(training: dict[str, Any], objective_map: tuple[int, int], bridge: GBABridgeProtocol) -> bool:
+    """No training map is reachable and the avatar stands in the objective's own map.
+
+    ``_training_directive`` then only holds the objective tile as a placeholder
+    destination (no ``training_route``), which cannot be walked to for grinding.
+    """
+    if training.get("training_route"):
+        return False
+    coords = bridge.get_player_coords_and_map()
+    return (int(coords["map_group"]), int(coords["map_num"])) == tuple(objective_map)
 
 
 @dataclass(frozen=True)
@@ -42,7 +56,9 @@ class CompletionPredicate:
         if self.kind == "item":
             return bridge.get_inventory().get(self.identifier, 0) >= self.value
         if self.kind == "party_species":
-            return any(int(mon["species"]) == self.identifier for mon in party)
+            # A full party sends gifts to the PC, with the same completion flag.
+            return (any(int(mon["species"]) == self.identifier for mon in party)
+                    or self.identifier in stored_species(bridge))
         coords = bridge.get_player_coords_and_map()
         return (coords["map_group"], coords["map_num"]) == (self.identifier, self.value)
 
@@ -267,11 +283,22 @@ class HTNCampaignPlanner:
         # unaffordable list cannot trap the agent at the counter.
         self.shop_cooldown_until = 0
         self.wants_balls = True
+        # PC swap: the orchestrator sets this after a failed attempt so the old
+        # "no compatible stocked HM" block is reported instead of a retry loop.
+        self.pc_swap_cooldown_until = 0
+        self._pc_anchors: dict[MapKey, dict[str, Any] | None] = {}
         self._restoring_for = ""
+        # Far-trip rule: the last engage-as-is note (shown live and logged).
+        self.last_engage_note = ""
         # Learned from defeats: attack types that counter an objective's roster
         # and catchable species carrying them (set by the orchestrator).
         self.learned_counters: dict[str, list[int]] = {}
         self.counter_targets: dict[str, list[int]] = {}
+        # Highest level observed in each objective's roster (orchestrator fills it).
+        self.boss_levels: dict[str, int] = {}
+        # Training maps found unusable (live grass unreachable, or a map-to-map
+        # ping-pong): map -> frame until which they are not proposed again.
+        self.training_bans: dict[MapKey, int] = {}
         self._last_completed: frozenset[str] = frozenset()
         self._mart_targets: list[dict[str, Any]] | None = None
         self._validate_dag()
@@ -296,19 +323,22 @@ class HTNCampaignPlanner:
                 completed.add(task.milestone_id)
         return frozenset(completed)
 
-    def _healing_directive(self, bridge: GBABridgeProtocol, hp: int, max_hp: int,
-                           completed: frozenset[str]) -> dict[str, Any]:
-        result: dict[str, Any] = {"mode": "HEAL_POKECENTER", "reason": f"Party health {hp}/{max_hp}", "action": "interact"}
-        if self.catalog is None:
-            return result
+    def _nearest_center(self, bridge: GBABridgeProtocol, completed: frozenset[str],
+                        anchor: Callable[[str, MapKey], dict[str, Any] | None],
+                        ) -> tuple[dict[str, Any], float, int, bool] | None:
+        """Closest Pokemon Center as (anchor, walk cost, cave maps on the way, validated live).
+
+        ``anchor(map_name, key)`` is the in-center tile to reach (the nurse, a PC tile).
+        """
+        assert self.catalog is not None
         coords = bridge.get_player_coords_and_map()
         current = (coords["map_group"], coords["map_num"])
         candidates: list[tuple[float, dict[str, Any]]] = []
         for key, raw in self.catalog.maps.items():
             if "PokemonCenter_1F" not in str(raw["name"]):
                 continue
-            nurse = [target for target in self.catalog.targets(str(raw["name"])) if "Nurse" in str(target["script"])]
-            if not nurse:
+            target = anchor(str(raw["name"]), key)
+            if target is None:
                 continue
             # Rank the whole hospital list using cheap topology, then validate
             # nearby alternatives. An unreachable Sevii hospital must never
@@ -318,23 +348,167 @@ class HTNCampaignPlanner:
             if route is not None:
                 walk = self.graph.estimate_route_cost(route, (coords["x"], coords["y"]))
                 entry = route[-1].destination_xy if route else (coords["x"], coords["y"])
-                walk += abs(int(nurse[0]["x"]) - entry[0]) + abs(int(nurse[0]["y"]) - entry[1])
-                candidates.append((walk, nurse[0]))
+                walk += abs(int(target["x"]) - entry[0]) + abs(int(target["y"]) - entry[1])
+                candidates.append((walk, target))
         ranked = sorted(candidates, key=lambda value: value[0])
-        for _, target in ranked[:8]:
+        for walk, target in ranked[:8]:
             target_key = int(target["map_group"]), int(target["map_num"])
             route = self.graph.find_route(current, target_key, completed, (coords["x"], coords["y"]), bridge)
             if route is not None:
-                result.update(dest=(*target_key, (target["x"], target["y"])),
-                              script=target["script"], npc_local_id=target["npc_local_id"])
-                break
-        if "dest" not in result and ranked:
+                caves = sum(1 for edge in route
+                            if self.catalog.maps.get(edge.source, {}).get("map_type") == "MAP_TYPE_UNDERGROUND")
+                return target, walk, caves, True
+        if ranked:
             # Live validation can fail transiently (warp frames); the nearest
-            # topologically reachable nurse is still the right destination.
-            target = ranked[0][1]
-            result.update(dest=(int(target["map_group"]), int(target["map_num"]), (target["x"], target["y"])),
-                          script=target["script"], npc_local_id=target["npc_local_id"])
+            # topologically reachable center is still the right destination.
+            walk, target = ranked[0]
+            return target, walk, 0, False
+        return None
+
+    def _nurse_anchor(self, map_name: str, key: MapKey) -> dict[str, Any] | None:
+        assert self.catalog is not None
+        nurse = [target for target in self.catalog.targets(map_name) if "Nurse" in str(target["script"])]
+        return nurse[0] if nurse else None
+
+    def _pc_anchor(self, map_name: str, key: MapKey) -> dict[str, Any] | None:
+        """Walkable tile beside the PC (metatile behavior MB_PC) and the key to face it."""
+        if key in self._pc_anchors:
+            return self._pc_anchors[key]
+        assert self.catalog is not None
+        result: dict[str, Any] | None = None
+        pc_behavior = self.catalog.constants.get("MB_PC", 131)
+        counter = self.catalog.constants.get("MB_COUNTER", 0x80)
+        behaviors, blocks = self.catalog.behavior_grid(key), self.catalog.grid(key)
+        height, width = blocks.shape
+        for py, px in sorted((int(y), int(x)) for y, x in zip(*(behaviors == pc_behavior).nonzero())):
+            # (dx, dy) from the PC to the standing tile; facing 1 down, 2 up, 3 left, 4 right.
+            for dx, dy, facing in ((0, 1, 2), (1, 0, 3), (-1, 0, 4), (0, -1, 1)):
+                sx, sy = px + dx, py + dy
+                if (0 <= sx < width and 0 <= sy < height and (int(blocks[sy, sx]) >> 10) & 3 == 0
+                        and int(behaviors[sy, sx]) != counter):
+                    result = {"x": sx, "y": sy, "map_group": key[0], "map_num": key[1], "map_name": map_name,
+                              "script": "PokemonCenter_PC", "npc_local_id": 0, "face_direction": facing,
+                              "pc_xy": (px, py)}
+                    break
+            if result is not None:
+                break
+        self._pc_anchors[key] = result
         return result
+
+    def _healing_directive(self, bridge: GBABridgeProtocol, hp: int, max_hp: int,
+                           completed: frozenset[str]) -> dict[str, Any]:
+        result: dict[str, Any] = {"mode": "HEAL_POKECENTER", "reason": f"Party health {hp}/{max_hp}", "action": "interact"}
+        if self.catalog is None:
+            return result
+        found = self._nearest_center(bridge, completed, self._nurse_anchor)
+        if found is None:
+            return result
+        target, walk, caves, validated = found
+        result.update(dest=(int(target["map_group"]), int(target["map_num"]), (target["x"], target["y"])),
+                      script=target["script"], npc_local_id=target["npc_local_id"], trip_cost=round(walk, 1),
+                      trip_validated=validated)
+        if validated:
+            result.update(trip_cave_maps=caves)
+        return result
+
+    def _pc_swap_directive(self, bridge: GBABridgeProtocol, task: CampaignMilestone, missing_moves: list[int],
+                           party: list[dict[str, Any]], completed: frozenset[str]) -> dict[str, Any] | None:
+        """Walk to a Pokemon Center PC to withdraw a stored species that can learn the missing HM.
+
+        Only when the HM is stocked, no party member can be taught it, and the PC
+        holds a compatible species; otherwise None (the caller reports the block).
+        """
+        if (self.catalog is None or self.custom_campaign or self.game != "firered" or not party or
+                bridge.frame_count < self.pc_swap_cooldown_until):
+            return None
+        if self._rom_catalog is None:
+            self._rom_catalog = RomCatalog(cast(Game, self.game))
+        rom = self._rom_catalog
+        item = hm_item_for_move(rom, bridge.get_inventory(), missing_moves[0])
+        if item is None or party_can_learn(rom, party, item):
+            return None
+        candidate = select_pc_candidate(rom, item, stored_pokemon(bridge))
+        if candidate is None:
+            return None
+        pending = [move for pending_task in self.milestones if pending_task.milestone_id not in completed
+                   for move in pending_task.required_moves]
+        deposit = choose_deposit(rom, party, hm_items_for_moves(rom, pending), pending)
+        if deposit is None and len(party) >= 6:
+            return None  # a full party with nobody expendable: no safe swap
+        found = self._nearest_center(bridge, completed, self._pc_anchor)
+        if found is None:
+            return None
+        anchor, walk, caves, validated = found
+        return {"mode": "PC_SWAP", "milestone": task.milestone_id, "moves": missing_moves, "action": "walk",
+                "dest": (int(anchor["map_group"]), int(anchor["map_num"]), (anchor["x"], anchor["y"])),
+                "face_direction": anchor["face_direction"], "pc_xy": anchor["pc_xy"], "trip_cost": round(walk, 1),
+                "trip_validated": validated,
+                "reason": f"Withdraw species {candidate.species} from the PC for move {missing_moves[0]}",
+                "pc_swap": {"hm_item": item, "target_species": candidate.species, "target_pid": candidate.pid,
+                            "box": candidate.box, "slot": candidate.slot,
+                            "deposit_pid": None if deposit is None else int(party[deposit]["pid"])}}
+
+    def _pre_battle_restore(self, bridge: GBABridgeProtocol, objective: str, party: list[dict[str, Any]],
+                            engage: str, completed: frozenset[str]) -> dict[str, Any] | None:
+        """The heal trip before a boss, or None to engage as is (note in ``last_engage_note``).
+
+        Deep in a dungeon the round trip to the center costs more than it buys
+        and the walk back undoes it (Mt. Moon B2F <-> Route 4 loop), so a lead
+        still fit to fight engages instead of leaving.
+        """
+        self._restoring_for = objective
+        hp = sum(int(mon["hp"]) for mon in party)
+        max_hp = max(1, sum(int(mon["maxHP"]) for mon in party))
+        restore = self._healing_directive(bridge, hp, max_hp, completed)
+        if "dest" not in restore or restore.get("trip_validated") is False:
+            # Inside one-way puzzle rooms (Petalburg Gym doors) the center is only
+            # topologically "reachable": an optional trip must not strand the agent.
+            self._restoring_for = ""
+            self.last_engage_note = f"No walkable way to a Pokemon Center before {objective}; engage as is"
+            return None
+        trip = float(restore.get("trip_cost", 0.0))
+        caves = int(restore.get("trip_cave_maps", 0))
+        if trip >= FAR_RESTORE_TRIP or caves >= FAR_RESTORE_CAVE_MAPS:
+            far = self.preparation.far_trip_engage_reason(objective, party, self.move_info, self.species_types,
+                                                          self._bag_healing_hp(bridge))
+            if far is not None:
+                self._restoring_for = ""
+                self.last_engage_note = f"{far} (center {round(trip)} tiles, {caves} cave floors away)"
+                return None
+        restore.update(reason=engage, pre_battle=objective, milestone=objective)
+        return restore
+
+    def _bag_healing_hp(self, bridge: GBABridgeProtocol) -> int:
+        """HP the bag's potions can restore mid-fight (0 when unreadable)."""
+        if self.catalog is None:
+            return 0
+        try:
+            return healing_stock(dict(bridge.get_inventory()), self.catalog.constants)
+        except (AttributeError, KeyError, ValueError, RuntimeError, OSError):
+            return 0
+
+    TRAINING_BAN_FRAMES = 30000
+
+    def ban_training_maps(self, keys: Sequence[MapKey], frame: int, frames: int | None = None) -> list[MapKey]:
+        """Stop proposing these grass maps for training for ``frames`` (returns the ones that were candidates)."""
+        banned: list[MapKey] = []
+        if self.catalog is None:
+            return banned
+        for key in keys:
+            raw = self.catalog.maps.get(key)
+            if raw is not None and str(raw["id"]) in self.catalog.land_encounters:
+                self.training_bans[key] = frame + (self.TRAINING_BAN_FRAMES if frames is None else frames)
+                banned.append(key)
+        return banned
+
+    def _training_banned(self, key: MapKey, frame: int) -> bool:
+        until = self.training_bans.get(key)
+        if until is None:
+            return False
+        if frame >= until:
+            del self.training_bans[key]
+            return False
+        return True
 
     def _training_directive(self, bridge: GBABridgeProtocol, task: CampaignMilestone,
                              completed: frozenset[str], party: list[dict[str, Any]]) -> dict[str, Any]:
@@ -345,9 +519,12 @@ class HTNCampaignPlanner:
             return result
         coords = bridge.get_player_coords_and_map()
         current = (coords["map_group"], coords["map_num"])
+        frame = int(getattr(bridge, "frame_count", 0))
         candidates: list[tuple[float, MapKey, tuple[int, int]]] = []
         for key, raw in self.catalog.maps.items():
             if raw["map_type"] not in ("MAP_TYPE_ROUTE", "MAP_TYPE_TOWN", "MAP_TYPE_CITY"):
+                continue
+            if key != current and self._training_banned(key, frame):
                 continue
             # Safari encounters cannot award battle XP. Grass attributes alone
             # also appear on decorative maps with no land encounter table.
@@ -371,8 +548,14 @@ class HTNCampaignPlanner:
                 grass.sort(key=lambda xy: abs(xy[0] - coords["x"]) + abs(xy[1] - coords["y"]))
                 point = next((xy for xy in grass if local.find_optimal_path((coords["x"], coords["y"], coords["z"]), xy) is not None), None)
                 if point is None:
+                    # The static topology of other maps cannot see what blocks the
+                    # live grid here (a Cut tree, a boulder): remember it, or the
+                    # next map's static route sends us straight back (Route 16 <->
+                    # Celadon every 17 frames).
+                    self.training_bans[key] = frame + self.TRAINING_BAN_FRAMES
                     continue
-                candidates.append((0, key, point))
+                self.training_bans.pop(key, None)
+                candidates.append((self._xp_penalty(key, party), key, point))
                 continue
             route = self.graph.find_route(current, key, completed, (coords["x"], coords["y"]), bridge)
             if route is not None:
@@ -387,7 +570,7 @@ class HTNCampaignPlanner:
                 if point is None:
                     continue
                 cost = self.graph.estimate_route_cost(route, (coords["x"], coords["y"])) + abs(point[0] - entry[0]) + abs(point[1] - entry[1])
-                candidates.append((cost + len(route), key, point))
+                candidates.append((cost + len(route) + self._xp_penalty(key, party), key, point))
         if candidates:
             _, key, point = min(candidates, key=lambda entry: entry[0])
             result.update(dest=(*key, point), action="train", training_route=self.catalog.maps[key]["name"])
@@ -429,6 +612,23 @@ class HTNCampaignPlanner:
                                 "risk_model": "level_and_hp_prior; update with observed outcomes"})
             result["training_candidates"] = choices
         return result
+
+    # Tile-equivalents charged per level the wild Pokemon sit below the lead:
+    # XP scales with the defeated level, so Route 3 (L6) grinds a L19 lead at
+    # ~60% of Route 4's (L10) rate and is only worth it when much closer.
+    TRAINING_XP_TILES_PER_LEVEL = 8.0
+
+    def _xp_penalty(self, key: MapKey, party: list[dict[str, Any]]) -> float:
+        if self.catalog is None or not party:
+            return 0.0
+        raw = self.catalog.maps.get(key)
+        land = self.catalog.land_encounters.get(str(raw["id"])) if raw is not None else None
+        mons = land.get("mons", []) if isinstance(land, dict) else []
+        if not mons:
+            return 0.0
+        wild = sum((int(mon["min_level"]) + int(mon["max_level"])) / 2 for mon in mons) / len(mons)
+        lead = max(int(mon["level"]) for mon in party)
+        return self.TRAINING_XP_TILES_PER_LEVEL * max(0.0, lead - 2 - wild)
 
     def _land_species(self, key: MapKey) -> frozenset[int]:
         if self.catalog is None:
@@ -740,7 +940,10 @@ class HTNCampaignPlanner:
             max_hp = max(1, sum(int(mon["maxHP"]) for mon in party_summary))
             healing_directive = self._healing_directive(bridge, hp, max_hp, completed)
             healing_directive["reason"] = healing_reason
-            return healing_directive
+            # No walkable way out (one-way puzzle rooms): carry on; a lost
+            # battle there returns the party to a center anyway.
+            if healing_directive.get("trip_validated") is not False:
+                return healing_directive
         shop = self.shopping_directive(bridge, party_summary, completed)
         if shop is not None:
             return shop
@@ -760,16 +963,27 @@ class HTNCampaignPlanner:
             # hand-written campaign hint once a defeat has taught them.
             required_types = self.learned_counters.get(task.milestone_id) or task.required_types
             readiness = self.preparation.assess(task.milestone_id, task.required_avg_level,
-                                               party_summary, required_types, metadata)
+                                               party_summary, required_types, metadata,
+                                               self.boss_levels.get(task.milestone_id, 0))
             if party_summary and not readiness.ready:
                 training = self._training_directive(bridge, replace(task, required_avg_level=readiness.target_level),
                                                      completed, party_summary)
                 training.update(preparation_reason=readiness.reason, trained_battles=readiness.trained_battles,
                                 training_budget_exhausted=readiness.budget_exhausted)
-                return training
+                if self.catalog is None or not training_trapped(training, task.map_key, bridge):
+                    return training
+                # Inside the objective's own one-way rooms (Petalburg Gym doors) no
+                # grass is walkable: the training fallback "dest" is the leader tile
+                # behind a door, a stationary loop. Engage; a loss returns to a center.
+                readiness = replace(readiness, reason="No walkable training ground from inside "
+                                    f"{task.milestone_id}'s map; engage with the current team")
+                self.last_engage_note = readiness.reason
             missing_moves = [move for move in task.required_moves
                              if not any(move in mon["moves"] for mon in party_summary)]
             if missing_moves:
+                swap = self._pc_swap_directive(bridge, task, missing_moves, party_summary, completed)
+                if swap is not None:
+                    return swap
                 return {"mode": "TEACH_FIELD_MOVE", "milestone": task.milestone_id, "moves": missing_moves,
                         "action": "teach", "dest": (*task.map_key, task.target_coords)}
             if (party_summary and self.is_battle_task(task) and not self.custom_campaign and
@@ -783,13 +997,10 @@ class HTNCampaignPlanner:
                 elif self._restoring_for != task.milestone_id and not self._near(bridge, task.map_key, completed):
                     engage = None
                 if engage is not None:
-                    self._restoring_for = task.milestone_id
-                    hp = sum(int(mon["hp"]) for mon in party_summary)
-                    max_hp = max(1, sum(int(mon["maxHP"]) for mon in party_summary))
-                    restore = self._healing_directive(bridge, hp, max_hp, completed)
-                    if "dest" in restore:
-                        restore.update(reason=engage, pre_battle=task.milestone_id, milestone=task.milestone_id)
+                    restore = self._pre_battle_restore(bridge, task.milestone_id, party_summary, engage, completed)
+                    if restore is not None:
                         return restore
+                    readiness = replace(readiness, reason=self.last_engage_note)
             result: dict[str, Any] = {"mode": "EXECUTE_MILESTONE", "milestone": task.milestone_id,
                     "dest": (*task.map_key, task.target_coords), "action": task.action, "script": task.script,
                     "npc_local_id": task.npc_local_id, "map_name": task.map_name, "puzzle": task.puzzle,

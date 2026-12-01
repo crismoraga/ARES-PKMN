@@ -21,6 +21,7 @@ from typing import BinaryIO, cast
 import torch
 
 from core.bridge.ffi_mgba import NativeLibMGBABridge
+from core.campaign_live import CampaignLivePublisher
 from core.game_data import Game, ROM_NAMES, ROOT
 from core.orchestrator import AresAutonomousOrchestrator
 from core.runtime_view import campaign_liveness, nested_mapping, process_identity, read_campaign_status
@@ -106,6 +107,25 @@ def _write_heartbeat(directory: Path, phase: str, frames: int, restart_count: in
         "generation": os.environ.get("ARES_WORKER_GENERATION", ""), "sequence": time.monotonic_ns(),
         "published_at": time.time(), "phase": phase, "frames": frames,
         "restart_count": restart_count}).encode("utf-8"))
+
+
+def _search_heartbeat(controller: AresAutonomousOrchestrator, directory: Path,
+                      restart_count: int, interval: float = 5.0) -> Callable[[], None]:
+    """Heartbeat from inside a long route search, which runs within one frame step.
+
+    Called by the search loop on the frame-owning thread after each finished
+    local walk, so it proves progress; a search that stops advancing stays silent.
+    """
+    last = 0.0
+
+    def beat() -> None:
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= interval:
+            last = now
+            _write_heartbeat(directory, "running", controller.bridge.frame_count, restart_count)
+
+    return beat
 
 
 def _latest_checkpoint(directory: Path) -> Path | None:
@@ -295,6 +315,8 @@ def _run_attempt(game: Game, backend: str, directory: Path, *, resume: bool,
     cleanup_errors: list[str] = []
     last_publish = 0.0
     recorder = TelemetryRecorder(directory)
+    # Dashboard feed (artifacts/live/campaign-<game>/) only for the genuine cartridge run.
+    live = CampaignLivePublisher(game) if backend == "native" and os.environ.get("ARES_LIVE_STATUS", "1") != "0" else None
     final_telemetry: dict[str, object] = {}
     try:
         _write_heartbeat(directory, "starting", 0, restart_count)
@@ -303,6 +325,8 @@ def _run_attempt(game: Game, backend: str, directory: Path, *, resume: bool,
                 ROOT.parent / ROM_NAMES[game], game == "emerald", checkpoint_dir=directory, seed=seed)
         else:
             controller = build_laboratory(game == "emerald", seed, checkpoint_dir=directory)
+        if isinstance(controller, AresAutonomousOrchestrator):
+            controller.topology.search_progress = _search_heartbeat(controller, directory, restart_count)
         if resume:
             _write_heartbeat(directory, "restoring", 0, restart_count)
             controller.load_checkpoint(checkpoint)
@@ -330,6 +354,8 @@ def _run_attempt(game: Game, backend: str, directory: Path, *, resume: bool,
                 _write_heartbeat(directory, "running", controller.bridge.frame_count, restart_count)
                 _publish_live(controller, directory)
                 recorder.sample(controller)
+                if live is not None:
+                    live.maybe_publish(controller)
                 last_publish = time.monotonic()
                 checkpoint_request = directory / "checkpoint.request"
                 stop_request = directory / "stop.request"
@@ -369,6 +395,9 @@ def _run_attempt(game: Game, backend: str, directory: Path, *, resume: bool,
                 recorder.sample(controller, force=True)
                 _publish_live(controller, directory, running=False,
                               error="" if failure is None else f"{type(failure).__name__}: {failure}")
+                if live is not None:
+                    live.maybe_publish(controller, force=True, running=False,
+                                       error="" if failure is None else f"{type(failure).__name__}: {failure}")
             except Exception as error:
                 cleanup_errors.append(f"telemetry: {type(error).__name__}: {error}")
             finally:
@@ -441,7 +470,13 @@ def _verified_checkpoint(directory: Path, game: Game, backend: str,
     # import is healthy recovery evidence, not permission to discard subsequent
     # training/XP from a requested, milestone or periodic save. Only explicitly
     # degraded snapshots lose priority, even if their frame number is greater.
-    candidates.sort(key=lambda path: _degraded_checkpoint_reason(_checkpoint_report(path).get("reason")))
+    reports = {path: _checkpoint_report(path) for path in dict.fromkeys(candidates)}
+    # Training survives restarts: a degraded (stall/error) bundle written after the
+    # party gained levels beats the older healthy one, whose restore would erase them.
+    baseline = next((_party_level_total(reports[path]) for path in reports
+                     if not _degraded_checkpoint_reason(reports[path].get("reason"))), 0)
+    candidates.sort(key=lambda path: _degraded_checkpoint_reason(reports[path].get("reason"))
+                    and _party_level_total(reports[path]) <= baseline)
     skipped = 0
     for checkpoint in dict.fromkeys(candidates):
         if checkpoint.name in excluded:
@@ -479,6 +514,14 @@ def _checkpoint_creation(path: Path) -> int:
         return int(path.name.rsplit("-", 1)[1])
     except (IndexError, ValueError):
         return 0
+
+
+def _party_level_total(report: Mapping[str, object]) -> int:
+    """Sum of the party levels recorded in a manifest status (0 when unknown)."""
+    levels = nested_mapping(report, "status").get("party_levels")
+    if not isinstance(levels, (list, tuple)):
+        return 0
+    return sum(value for value in levels[:6] if type(value) is int and 0 < value <= 100)
 
 
 def _degraded_checkpoint_reason(value: object) -> bool:

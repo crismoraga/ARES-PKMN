@@ -1,0 +1,148 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[spanish,es-noshorthands,es-tabla]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\fitcol}[1]{\resizebox{\columnwidth}{!}{#1}}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+
+% Resultados: todos los números salen de generated/numbers.tex (scripts/ares_u_report_assets.py).
+\InputIfFileExists{generated/numbers.tex}{}{}
+\InputIfFileExists{generated/numbers_pixel.tex}{}{}
+\newcommand{\val}[1]{\ifcsname #1\endcsname\csname #1\endcsname\else\textbf{\textcolor{red}{??}}\fi}
+\newcommand{\inputgen}[1]{\IfFileExists{generated/#1}{\input{generated/#1}}{\textbf{\textcolor{red}{[\detokenize{#1} pendiente]}}}}
+\newcommand{\figgen}[2]{\IfFileExists{figs/#1}{\includegraphics[width=#2]{figs/#1}}{\fbox{\parbox{#2}{\centering\textcolor{red}{[figura \detokenize{#1} pendiente]}}}}}
+
+\newcommand{\autor}{Cristóbal Moraga}
+\newcommand{\rolusm}{202130008-2}
+
+\begin{document}
+
+\title{ARES-U: transferencia de conocimiento entre cinco generaciones de Pokémon, de la pantalla a los botones}
+
+\author{\IEEEauthorblockN{\autor}
+\IEEEauthorblockA{Rol USM: \rolusm\\
+IPD434 Seminario de Soft Computing, Universidad Técnica Federico Santa María\\
+Código: \url{https://github.com/crismoraga/ARES-PKMN} (rama \texttt{ipd434})}}
+
+\maketitle
+
+\begin{abstract}
+Los agentes que juegan Pokémon se especializan en un juego. Este trabajo mide si un agente transfiere lo aprendido al siguiente, en 8 juegos de 4 consolas (Gen~1--5), con un tablero de veredictos (criterio previo, línea base, IC, replicación). Un Transformer sin identificadores entrenado en Gen~1 vence a la heurística Greedy en especies nunca vistas de Gen~3 ($p_{\mathrm{Holm}}=\val{EoneHOneGenThreeP}$). Una CNN+PPO de GBA arranca mejor que el azar en juegos nuevos y, con currículo, supera a entrenar desde cero en Esmeralda y Platino; sin reentrenar, también combate mejor que el azar desde puntos de control del cartucho. Un agente que solo ve la pantalla acumula una base de conocimiento agnóstica al juego que, pasada de juego en juego, reduce los fotogramas hasta los primeros pasos en el mundo (razón \val{PxChainRatio}, $p=\val{PxChainP}$), también en juegos de DS no usados para diseñarlo; en combate no supera al azar. El tablero también rechaza: la transferencia ingenua empeora, lo heredado sobre qué hacer en el mundo reduce la exploración, la población evolutiva no supera a un linaje único y una señal de progreso fue explotada.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Aprendizaje por transferencia, transferencia negativa, computación evolutiva, Transformers, aprendizaje por refuerzo, Pokémon.
+\end{IEEEkeywords}
+
+\section{Introducción}
+Los agentes RL sobre \emph{Pokémon Red} entrenan un solo juego con decenas de términos de recompensa específicos, scripts y \emph{savestates} \cite{pleines2025pokemonred,rubinstein2025pokerl}. Los LLM terminan juegos gracias a \emph{harnesses} con RAM convertida a texto, sin aprender entre corridas \cite{gemini25report,karten2026pokeagent}. En 72 trabajos, repositorios y videos revisados no encontramos un agente que entrene en un juego de la saga y se evalúe en otro.
+
+La saga conserva la mecánica (menús, cuadrícula, tipos) y cambia el contenido y la consola: es un banco natural para medir transferencia. \textbf{Contribuciones:} (1) una capa común (mGBA, DeSmuME) sobre 8 juegos de 5 generaciones, donde el agente ve solo la pantalla y la RAM solo la lee un árbitro; (2) E1: reglas de combate transferidas a especies no vistas; (3) E3/E4: transferencia entre consolas y currículo frente a entrenar desde cero; (4) E5: evolución por torneo, fusión y herencia con cómputo igualado; (5) E7: un agente solo-píxeles con base de conocimiento transferible y corridas reproducibles bit a bit; (6) T3: combate desde puntos de control frente a PPO y heurísticas; (7) un tablero de veredictos que también registra lo rechazado.
+
+\section{Trabajos relacionados}
+\textbf{RL}: PPO con recompensa de exploración en \emph{Red} \cite{whidden2023pokemonred,pleines2025pokemonred}; PokeRL lo termina con scripts \cite{rubinstein2025pokerl}. \textbf{LLM}: Gemini y Claude completan juegos con \emph{pathfinders} y minimapas \cite{gemini25report,bradshaw2026yearlate}; PokéAgent separa harness y modelo \cite{karten2026pokeagent}. \textbf{Combate}: Metamon, PokéChamp, PokéLLMon \cite{grigsby2025metamon,karten2025pokechamp,hu2024pokellmon}, en un formato. \textbf{Generalistas}: VPT, SIMA, NitroGen, con datos masivos \cite{baker2022vpt,sima2024,nitrogen2026}. \textbf{Poblaciones}: PBT \cite{jaderberg2017pbt}, la liga de AlphaStar \cite{vinyals2019alphastar} y las sopas de modelos \cite{wortsman2022soups}; aquí se encadenan \emph{entre juegos}. \textbf{Transferencia}: en RL se transfiere entre tareas con espacios relacionados \cite{taylor2009transfer}, y la fuente puede dañar al objetivo (transferencia negativa) \cite{rosenstein2005transfer,wang2019negative}; E7 mide ambos casos.
+
+\section{Método}
+\subsection{Capa de abstracción de juego (GAL)}
+GB, GBC y GBA corren sobre mGBA compilado con ambos núcleos; NDS sobre DeSmuME. Toda pantalla se reduce a $84\times84$ en gris (pila de 4) y la acción es uno de 9 botones universales; el agente nunca usa el táctil. La RAM se usa \emph{solo para medir}, con adaptadores descubiertos caminando (Rojo en español está desplazado 5 bytes respecto de pokered). La métrica universal son las \emph{pantallas únicas} por episodio (firma de $7\times7$ bloques, 4 niveles de gris).
+
+\subsection{Agentes}
+\textbf{Exploración}: encoder convolucional preentrenado como autoencoder \cite{hinton2006ae} y actor-crítico PPO \cite{schulman2017ppo} con novedad RND \cite{burda2018rnd} y episódica; sin recompensa del juego ni scripts. \textbf{Combate}: cada Pokémon y cada acción son \emph{tokens} de atributos (tipos, estadísticas, PS, estado; tipo, potencia, eficacia y daño estimado), \textbf{sin identificadores} de especie ni de movimiento, sobre el motor Gen~3 de ARES. Un Transformer pre-norm (3 capas, 4 cabezas, $d=128$) \cite{vaswani2017attention} elige con atención de puntero sobre acciones legales y se entrena con PPO por \emph{self-play} contra una liga.
+
+\subsection{Evolución generacional (E5): proponer, combatir, fusionar, heredar}
+
+
+Cada generación: \textbf{proponer} $K=4$ hijos del padre (élite + mutación de hiperparámetros); \textbf{combatir} todos contra todos en validación con ratings Bradley--Terry (selección por torneo); \textbf{fusionar} con sopa codiciosa de pesos \cite{wortsman2022soups} si comparten padre, o destilando el top-3 \cite{rusu2016policydistill} si no (la simetría de permutación impide promediar \cite{ainsworth2023rebasin}); \textbf{heredar}: la propuesta única es el padre de la siguiente generación. Nada se elige con datos de test.
+
+\textbf{Relación con IPD434.} RL (PPO, DQN), Transformers y transferencia (E1, E3, E4, E7), autoencoders y aprendizaje adversarial (encoder, liga), CNN (encoder entre consolas) y computación evolutiva (torneo, mutación, elitismo y fusión en E5).
+
+\subsection{Agente solo-píxeles con base de conocimiento (E7)}
+El agente recibe solo fotogramas RGB a resolución nativa (en NDS, ambas pantallas) y solo oprime botones; en NDS, si lleva 12 pasos sin ver nada nuevo, también toca una celda de una grilla de $3\times3$. Una visión agnóstica al juego estima desplazamiento de la cámara, choques, transiciones, cuadros de texto, cursores y barras de PS, y clasifica la pantalla en 7 contextos (negro, texto, menú, combate, menú de combate, mundo, escena). Cada pulsación se etiqueta por su consecuencia (se movió, chocó, avanzó texto, abrió o cerró menú, pantalla nueva, nada). Por contexto, el agente elige con UCB \cite{auer2002ucb} y recompensa de novedad visual; en el mundo, el desplazamiento estimado sirve de odometría y prefiere casillas poco visitadas y no bloqueadas. Lo aprendido se guarda en una \emph{base de conocimiento} (KB) sin nada específico de un juego: consecuencias por (familia de consola, contexto, botón), valores de acción, tamaño de casilla y prototipos de pantalla. La KB se fusiona sumando conteos y se identifica por su sha256. Lo importado entra como \emph{prior acotado}: a lo más 6 pseudo-ensayos por (contexto, acción) si viene de la misma familia de consola y 2 si viene de otra, y la exploración cuenta solo los ensayos del juego actual, así que cada acción se prueba en el juego nuevo. Un \emph{árbitro} lee la RAM (mapa, posición, combate) para puntuar; el agente no lo importa (lo verifica un test). Los emuladores son deterministas con el reloj fijado; cada corrida guarda ROM (sha256), semilla, versión, KB de entrada y registro de botones con hashes de fotogramas, y se reproduce bit a bit.
+
+\section{Protocolo experimental}
+\textbf{E1}: entrena con especies de Gen~1; evalúa en Gen1, Gen1-H, Gen2$^\ast$ y Gen3$^\ast$ nunca vistas. Se comparan PPO-Transformer, PPO+IDs, BC$\to$PPO, BC y DQN-MLP \cite{mnih2015dqn}, con $6\cdot10^6$ decisiones, 5 semillas y \val{EoneBattles} combates por split con asientos intercambiados. La familia H1--H4 está pre-registrada (commit \texttt{53d61ec}); se usa permutación pareada por cambio de signo con corrección de Holm.
+\textbf{E3/E4}: E3 compara, en cada juego nuevo, el azar con la política de GBA sin reentrenar, ajustada o desde cero. E4 recorre el currículo frente a la práctica actual (desde cero, mismo presupuesto: 30k pasos en GB/GBC/GBA y 8k en NDS). El puntaje normalizado es $(R-R_{\text{azar}})/(R_{\text{cero}}-R_{\text{azar}})$: 0 es el azar y 1 la práctica actual.
+\textbf{E5-combate}: G0 con 10 propuestas de E1 (torneo de 200 combates por par, destilación); G1 y G2 entrenan 4 hijos de $7.5\cdot10^5$ pasos en Gen2 y Gen3. Control: \emph{linaje único} con el mismo cómputo. 3 semillas, 500 combates de test por split; C1--C6 fijadas antes (commit \texttt{392d951}).
+
+\textbf{E5-combate v2}: como el torneo de la v1 (error ${\approx}0.035$) no distinguía propuestas que difieren en ${<}0.015$, la v2 usa hijos en nichos, aptitud con $10^4$ combates pareados contra un panel y fusión aceptada por diferencia pareada; se evalúa en 2000 combates de test nuevos (D1--D6, commit \texttt{3e6e549}).
+\textbf{E6}: igual que la línea base desde cero, pero con el bono de novedad de lugar (fundido $\to$ escena nueva).
+\textbf{E7}: T1 va del encendido a dos pasos consecutivos de 1--2 casillas en un mismo mapa vistos por el árbitro; la métrica es fotogramas hasta el éxito (un fallo cuenta como presupuesto$+1$; 60k en GB/GBA y 40k en NDS). Condiciones con la misma semilla: KB vacía, \emph{fusión} de las KB de los otros 7 juegos y \emph{cadena} Rojo$\to$Cristal$\to$R.~Fuego$\to$Esmeralda$\to$Platino$\to$HeartGold$\to$Negro$\to$Negro~2, donde cada juego hereda la KB del anterior. Son 8 juegos y 10 semillas. La forma de usar lo importado se eligió entre 4 variantes solo con GB/GBA y semillas 0--4; los juegos de DS y las semillas 5--9 quedan como prueba (commit \texttt{923944c}). T2 parte del estado final de la corrida vacía de T1 (reproducido y verificado por hash) y explora 30k fotogramas (15k en NDS) con la KB propia del juego o con ella más la KB de exploración acumulada en la cadena; la métrica primaria, casillas distintas, se fijó antes de correr (commit \texttt{65fc771}). Se usa Wilcoxon sobre el logaritmo de la razón, pareado por juego$\times$semilla, y Mann--Whitney con Holm por juego. \textbf{Hipótesis:} H5, la cadena acelera T1; H6, también en DS; H7, la fusión acelera T1; H8, la cadena aumenta la exploración en T2; H9 (commit \texttt{33f9268}), una segunda vuelta por la saga es más rápida que la primera.
+\textbf{Hardware}: Ryzen~7 5700X3D, 24\,GB, RX~6700~XT (DirectML).
+
+\textbf{Cuándo está bien.} Combate: puntaje $=$ (victorias $+$ empates/2)/combates frente a Greedy en combates de test nunca usados para elegir; bien si $p_{\mathrm{Holm}}<0.05$ pareado. Exploración: pantallas únicas normalizadas (0 = azar, 1 = desde cero); bien si el IC95\% (bootstrap jerárquico) queda sobre 0 al llegar o sobre 1 tras entrenar. La métrica se valida contra la RAM, la selección con la correlación validación--test y los hallazgos repitiéndolos en datos nuevos (Tabla~\ref{tab:score}).
+\textbf{T3, combate desde puntos de control.} Partidas guardadas con el primer Pokémon ya en el equipo: CP-A, combate salvaje y luego juego libre (Rojo, Cristal, R.~Fuego, Esmeralda, Platino); CP-B, combate contra entrenador o rival, del que no se puede huir (Rojo, Cristal, R.~Fuego con 3 medallas, Negro). Cinco técnicas con el mismo estado, semilla y límite (24k fotogramas; 16k en DS): azar, heurística \emph{siempre A}, la política PPO de E4 sin reentrenar, esa política ajustada para combatir (PPO, recompensa = caída de las barras de PS; sin Esmeralda, Platino ni Negro), y el agente E7 (recompensa extra: bajar la barra de PS rival, vista en píxeles) sin KB y con la KB que dejaron sus combates en los puntos anteriores. Primarias fijadas antes (commit \texttt{b040b80}): en CP-B ganar (terminar sin derrota total) y en cuánto tiempo; en CP-A, combates superados; Elo por duelos por episodio.
+
+\begin{table*}[t]
+\caption{Tablero de veredictos (generado por \texttt{scripts/ares\_u\_scorecard.py}). Criterios fijados antes de ver los resultados de test. $\checkmark$: se cumple; $\times$: no se cumple; parcial: en $k$ de $n$ juegos. $p_H$: $p$ con Holm.}
+\label{tab:score}
+\centering\tiny\setlength{\tabcolsep}{2.5pt}\renewcommand{\arraystretch}{1.0}
+\inputgen{tab_score_compact.tex}
+\end{table*}
+
+\section{Resultados}
+\textbf{E1, patrones de combate.} El PPO-Transformer obtiene \val{EonePpoGreedyGenOneTrain} contra Greedy en Gen1 y \val{EonePpoGreedyGenThree} en Gen3$^\ast$ nunca vista; el DQN cae de \val{EoneDqnGreedyGenOneTrain} a \val{EoneDqnGreedyGenThree}. H1 y H3 se confirman: aprende reglas de tipos y estadísticas válidas para especies nuevas; H2 (IDs) y H4 (imitación) no son significativas.
+
+\textbf{E3, patrones entre consolas.} La política entrenada solo en GBA supera al azar sin reentrenar en 4 de 6 juegos nuevos (Tabla~\ref{tab:score}); la métrica de pantallas se correlaciona con celdas RAM ($\rho=\val{EthreeRho}$). Heredar solo el encoder rinde como desde cero (Rojo 265 frente a 266 pantallas) y ajustar la política completa rinde más (279): se transfiere conducta, no solo percepción.
+
+
+
+\textbf{E4, currículo Gen~1$\to$5.} Al llegar a cada juego el agente ya supera al azar (Cristal \val{EfourFinetuneCristalJump}, Esmeralda \val{EfourFinetuneEmeraldJump}, Platino \val{EfourFinetunePlatinoJump}); tras entrenar llega a \val{EfourFinetuneCristalNorm}, \val{EfourFinetuneEmeraldNorm} y \val{EfourFinetunePlatinoNorm} (IC sobre 1 en Esmeralda y Platino). Costo: olvido (Rojo \val{EfourFinetuneRojoFinal} al final).
+
+
+
+\textbf{E5-combate.} La propuesta unificada se adapta a cada generación (Gen2: \val{EfivebUZeroGenTwo} $\to$ \val{EfivebUTwoGenTwo}) sin perder Gen1, pero no supera al linaje único con el mismo cómputo, y la mejora inicial en Gen1 no se replicó en 2000 combates nuevos: con $10^4$ combates pareados los hijos difieren en $\pm0.005$ (error $0.003$); no hay diferencias reales que seleccionar.
+
+\textbf{E6.} El currículo ve más pantallas pero no llega a más \emph{mapas}. Un bono por fundido a negro (cambio de lugar, visto en píxeles) no lo corrigió: con coeficiente 50 el agente lo explotó abriendo menús (START+A de 3\% a 39\% en Esmeralda), \emph{reward hacking} detectado por el tablero.
+
+\textbf{T3, combate en el cartucho.} La Tabla~\ref{tab:t3} resume 9 puntos de control $\times$ 10 semillas. \input{generated/t3_reading_report.tex}
+
+\begin{table}[t]
+\caption{T3: combate desde puntos de control (10 semillas por punto). CP-B: combates ganados de los decididos y mediana de segundos de juego hasta ganar; CP-A: combates superados y capturas por episodio; Elo por duelos.}
+\label{tab:t3}
+\centering\scriptsize\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{\inputgen{tab_t3.tex}}
+\end{table}
+
+
+\begin{figure*}[t]
+\centering
+\figgen{pixel_transfer.pdf}{0.72\textwidth}
+\caption{E7, agente solo-píxeles, un punto por semilla y la mediana como barra. (a) T1: razón de fotogramas hasta los primeros pasos con KB previa frente a KB vacía (escala log; $<1$ es más rápido). Rojo es el primer juego de la cadena. (b) T2: razón de casillas distintas visitadas con la KB de la cadena frente a solo la KB propia, desde el mismo estado ($>1$ explora más), y las ablaciones que quitan o dejan solo los valores de acción heredados de juegos anteriores.}
+\label{fig:pixel}
+\end{figure*}
+
+\textbf{E7, transferencia ingenua (negativa).} La primera versión importaba la KB a peso completo: con la fusión de los otros 7 juegos fue más lenta en \val{PxXoneLooWorse} de \val{PxXoneLooN} pares (razón mediana \val{PxXoneLooRatio}, $p=\val{PxXoneLooP}$). Miles de ensayos de otras consolas ahogaban la evidencia del juego actual (en Rojo Fuego pulsaba B en menús porque en otros juegos B producía pantallas nuevas); eso motivó el prior acotado.
+
+\textbf{E7, la cadena acelera la interfaz (H5, H6).} Con el prior acotado, la cadena es más rápida en \val{PxChainBetter} y más lenta en \val{PxChainWorse} de \val{PxChainN} pares (razón \val{PxChainRatio}, $p=\val{PxChainP}$; Fig.~\ref{fig:pixel}a). En los juegos de DS, no usados para diseñar, el resultado se mantiene (\val{PxChainDsBetter} frente a \val{PxChainDsWorse}, $p=\val{PxChainDsP}$), y también en las semillas 5--9 (razón \val{PxChainLateRatio}, $p=\val{PxChainLateP}$). Ningún juego por separado es significativo tras Holm: el efecto es pequeño y consistente, no grande. La fusión de los otros 7 juegos no tiene efecto (razón \val{PxLooRatio}, $p=\val{PxLooP}$; H7 rechazada). Platino sigue sin resolverse: el agente entra al menú de ayuda del profesor y no sale.
+
+\textbf{E7, la conducta en el mundo no se transfiere (H8).} En T2 la cadena explora \emph{menos}: mejor en \val{PxTtwoBetter} y peor en \val{PxTtwoWorse} de \val{PxTtwoN} pares (razón \val{PxTtwoRatio}, $p=\val{PxTtwoP}$; Fig.~\ref{fig:pixel}b). En GB/GBA la fracción de pasos caminando baja de \val{PxFieldOwn}\% a \val{PxFieldChain}\%: cuando el mundo está quieto, lo heredado favorece A o START (que en las introducciones de otros juegos producían novedad) en vez de caminar. Ablación con las mismas KB de entrada: sin los valores de acción heredados el daño desaparece (razón \val{PxTtwoNoValRatio}, $p=\val{PxTtwoNoValP}$), y con solo esos valores tampoco aparece (\val{PxTtwoOnlyValRatio}, $p=\val{PxTtwoOnlyValP}$): el daño surge de la combinación de consecuencias y valores heredados, no de una parte aislada.
+
+\textbf{E7, más experiencia (H9).} Una segunda vuelta por la saga, partiendo de todo lo aprendido en la primera, sigue siendo mejor que partir vacío (\val{PxLapTwoBetter} frente a \val{PxLapTwoWorse} de \val{PxLapTwoN}, razón \val{PxLapTwoRatio}, $p=\val{PxLapTwoP}$; en Cristal 10 de 10 semillas), pero no mejora sobre la primera (razón \val{PxLapTwoVsOneRatio}, $p=\val{PxLapTwoVsOneP}$): el prior acotado limita por diseño cuánto pesa la experiencia acumulada.
+
+\section{Análisis y discusión}
+\textbf{Patrones que persisten y herencia.} Reglas sobre atributos sobreviven a especies nuevas y una política de GBA explora mejor que el azar en otras consolas; heredarla acelera la generación siguiente, con olvido como costo \cite{kirkpatrick2017ewc}. La población de E5 no supera a un linaje con igual cómputo por falta de varianza: ajustes del mismo padre convergen a la misma meseta; aportaría con escuelas distintas alineadas por permutaciones \cite{ainsworth2023rebasin}.
+
+
+\textbf{Qué se transfiere y qué no (E7).} Se transfiere la \emph{semántica de la interfaz}: qué botón avanza el texto, cuál abre o cierra un menú, cómo se ve cada pantalla. Eso es común a la saga y acelera el juego siguiente aun entre consolas. No se transfiere el \emph{valor} de una acción en el mundo, que depende del juego y del momento; importarlo produce transferencia negativa \cite{wang2019negative}. El orden importa: la cadena, que corrige en cada juego lo que hereda antes de pasarlo, ayuda; la fusión de siete juegos aprendidos por separado no. La lección práctica es transferir conocimiento factorizado (qué hace un botón), reaprender las preferencias y medir siempre contra el caso sin transferencia. Que la segunda vuelta no mejore indica el siguiente paso: un prior cuya confianza crezca cuando varios juegos coinciden, en vez de un tope fijo.
+\textbf{Combate en el cartucho (T3).} Lo que transfiere conducta de combate entre juegos es la red: la CNN de E4 y el Transformer de E1 aprenden políticas, mientras que el bandido por contexto del agente E7 solo aprende qué hace cada botón; sin una representación del estado del combate, la novedad lo lleva a explorar menús. Esto separa los papeles: la base de conocimiento resuelve la interfaz de un juego nuevo y la red debe decidir en combate. Unirlas exige leer el estado del combate desde la pantalla, el siguiente paso.
+\textbf{Limitaciones.} Explorar no es avanzar en la historia, y nada aquí equivale a terminar un juego. E1 y E5-combate cambian especies, no la mecánica de Gen~4+. Hay 3 semillas en E3--E5, y el presupuesto en NDS es corto (${\sim}150$ cuadros/s). Platino requirió una elección manual documentada en el tutorial de inicio (E3--E5); en E7 sigue sin resolverse. E7 mide la interfaz y los primeros pasos, no combate ni progreso.
+
+\section{Conclusiones y trabajo futuro}
+Un agente que solo ve píxeles y oprime los mismos botones corre en 8 juegos de 5 generaciones, reutiliza lo aprendido de una a otra y, en dos de tres juegos medidos, supera a la práctica actual de entrenar cada juego desde cero. El ciclo proponer--combatir--fusionar--heredar hace explícita esa evolución cognitiva y aplica, en un solo sistema, la transferencia, el aprendizaje adversarial y la computación evolutiva del curso. El tablero de veredictos, que también mide la medición, separa lo que se sostiene de lo que no: el mismo cómputo repartido en una población no rinde más, un hallazgo no se replicó y una señal de progreso fue explotada. En combate dentro del cartucho, la red PPO entrenada en otros juegos supera al azar sin reentrenar; el agente de base de conocimiento no. El agente solo-píxeles separa lo que la saga comparte de lo que no: el conocimiento de la interfaz pasa de un juego a otro y acelera el siguiente, también en DS (no vistos al diseñar); el valor de las acciones en el mundo no pasa y, si se importa, reduce la exploración. Siguen el repaso de generaciones previas contra el olvido, la fusión entre escuelas con alineación de permutaciones, subobjetivos de historia aprendidos y el combate en el cartucho.
+
+\bibliographystyle{IEEEtran}
+% generated/refs.bib = docs/investigacion/referencias.bib sin las URLs de arXiv (el ID ya las identifica).
+{\let\footnotesize\scriptsize\bibliography{generated/refs,extra}}
+
+\end{document}

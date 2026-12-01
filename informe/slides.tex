@@ -1,0 +1,629 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-noshorthands]{babel}
+\usepackage{lmodern}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{booktabs,graphicx,amsmath,amssymb,xcolor,tikz,array,multimedia}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+
+% ------------------------------------------------------------ paleta gen 1-3
+\definecolor{pkred}{HTML}{E3350D}
+\definecolor{pkdark}{HTML}{2B2D35}
+\definecolor{pkblue}{HTML}{2A75BB}
+\definecolor{pkyellow}{HTML}{FFCB05}
+\definecolor{pkgreen}{HTML}{3FA34D}
+\definecolor{pkcream}{HTML}{F8F4E6}
+\definecolor{pkgray}{HTML}{8A8F98}
+\definecolor{boxblue}{HTML}{4A6FA5}
+
+\InputIfFileExists{generated/numbers.tex}{}{}
+\InputIfFileExists{generated/numbers_pixel.tex}{}{}
+\newcommand{\val}[1]{\ifcsname #1\endcsname\csname #1\endcsname\else\textbf{\textcolor{red}{??}}\fi}
+\newcommand{\inputgen}[1]{\IfFileExists{generated/#1}{\input{generated/#1}}{\textbf{\textcolor{red}{[\detokenize{#1} pendiente]}}}}
+\newcommand{\figgen}[2]{\IfFileExists{figs/#1}{\includegraphics[width=#2]{figs/#1}}{\fbox{\parbox{#2}{\centering\textcolor{red}{[figura \detokenize{#1} pendiente]}}}}}
+
+% ------------------------------------------------------------ elementos Pokémon
+\newcommand{\pokeball}[1]{%
+  \begin{tikzpicture}[baseline=-0.5ex]
+    \fill[pkred] (0,0) ++(0:#1) arc (0:180:#1) -- cycle;
+    \fill[white] (0,0) ++(180:#1) arc (180:360:#1) -- cycle;
+    \fill[pkdark] (-#1,-0.09*#1) rectangle (#1,0.09*#1);
+    \draw[pkdark, line width=0.12*#1 cm] (0,0) circle (#1);
+    \fill[pkdark] (0,0) circle (0.36*#1);
+    \fill[white] (0,0) circle (0.22*#1);
+  \end{tikzpicture}}
+\newcommand{\dlg}[2][\linewidth]{%
+  \begin{tikzpicture}
+    \node[draw=boxblue, line width=2.2pt, rounded corners=5pt, fill=white, inner sep=7pt, text width=#1-20pt,
+          double=white, double distance=1.4pt] (b) {#2};
+    \fill[pkred] ($(b.south east)+(-12pt,9pt)$) -- ++(-6pt,0) -- ++(3pt,-5pt) -- cycle;
+  \end{tikzpicture}}
+\newcommand{\card}[4][\linewidth]{%
+  \begin{tikzpicture}
+    \node[fill=#2, text=white, inner sep=5pt, text width=#1-16pt, font=\bfseries\small, anchor=north] (h) at (0,0) {#3};
+    \node[draw=#2, line width=1.5pt, fill=white, inner sep=6pt, text width=#1-16pt, anchor=north] (c) at (h.south) {\small #4};
+    \node[fill=#2, text=white, inner sep=5pt, text width=#1-16pt, font=\bfseries\small, anchor=north] at (0,0) {#3};
+  \end{tikzpicture}}
+\newcommand{\bignum}[2]{{\color{#1}\fontsize{30}{32}\selectfont\bfseries #2}}
+\newcommand{\yes}{{\color{pkgreen}\large$\checkmark$}}
+\newcommand{\no}{{\color{pkred}\large$\times$}}
+
+% ------------------------------------------------------------ tema
+\setbeamertemplate{navigation symbols}{}
+\setbeamercolor{background canvas}{bg=pkcream}
+\setbeamercolor{normal text}{fg=pkdark}
+\setbeamercolor{structure}{fg=pkred}
+\setbeamertemplate{itemize item}{\tikz\fill[pkred] (0,0) circle (2.3pt);}
+\setbeamertemplate{frametitle}{%
+  \transfade[duration=0.25]%
+  \begin{tikzpicture}[remember picture, overlay]
+    \fill[pkred] (current page.north west) rectangle ([yshift=-1.05cm]current page.north east);
+    \fill[pkdark] ([yshift=-1.05cm]current page.north west) rectangle ([yshift=-1.17cm]current page.north east);
+    \node[anchor=west, text=white, font=\Large\bfseries] at ([xshift=0.5cm, yshift=-0.53cm]current page.north west) {\insertframetitle};
+    \node at ([xshift=-0.7cm, yshift=-0.53cm]current page.north east) {\pokeball{0.32}};
+  \end{tikzpicture}%
+  \vspace{0.8cm}}
+\setbeamertemplate{footline}{%
+  \begin{tikzpicture}[remember picture, overlay]
+    \node[anchor=west, font=\scriptsize\bfseries, text=pkdark] at ([xshift=0.4cm, yshift=0.32cm]current page.south west) {EXP};
+    \fill[pkdark!20] ([xshift=1.0cm, yshift=0.27cm]current page.south west) rectangle ([xshift=-1.6cm, yshift=0.37cm]current page.south east);
+    \pgfmathsetmacro{\expfrac}{\insertframenumber/\inserttotalframenumber}
+    \fill[pkblue] ([xshift=1.0cm, yshift=0.27cm]current page.south west) rectangle
+      ($([xshift=1.0cm, yshift=0.37cm]current page.south west)!\expfrac!([xshift=-1.6cm, yshift=0.37cm]current page.south east)$);
+    \node[anchor=east, font=\scriptsize, text=pkgray] at ([xshift=-0.4cm, yshift=0.32cm]current page.south east) {\insertframenumber/\inserttotalframenumber};
+  \end{tikzpicture}}
+\newcommand{\seccion}[3]{%
+  \begin{frame}[plain]
+  \transdissolve[duration=0.4]
+  \begin{tikzpicture}[remember picture, overlay]
+    \fill[pkdark] (current page.south west) rectangle (current page.north east);
+    \foreach \y in {0,0.6,...,10} {\fill[white!8!pkdark] ([yshift=\y cm]current page.south west) rectangle ([yshift=\y cm+0.3cm]current page.south east);}
+    \node at ([yshift=1.2cm]current page.center) {\pokeball{1.1}};
+    \node[draw=boxblue, line width=2.5pt, double=white, double distance=1.5pt, rounded corners=6pt, fill=white,
+          text width=11cm, inner sep=10pt, font=\Large] at ([yshift=-1.5cm]current page.center)
+          {\textbf{#1}\\[2pt]{\normalsize #2}};
+    \node[font=\small, text=white] at ([yshift=-3.1cm]current page.center) {#3};
+  \end{tikzpicture}
+  \end{frame}}
+
+\begin{document}
+
+% ============================================================ PORTADA
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \fill[pkred] (current page.north west) rectangle ([yshift=-4.2cm]current page.north east);
+  \fill[white] ([yshift=-4.2cm]current page.north west) rectangle (current page.south east);
+  \fill[pkdark] ([yshift=-4.0cm]current page.north west) rectangle ([yshift=-4.45cm]current page.north east);
+  \node at ([yshift=-4.22cm]current page.north) {\pokeball{1.0}};
+  \node[text=white, font=\fontsize{40}{44}\selectfont\bfseries, anchor=west] at ([yshift=-1.4cm, xshift=1.2cm]current page.north west) {ARES-U};
+  \node[text=white, font=\large, anchor=west, align=left] at ([yshift=-2.9cm, xshift=1.2cm]current page.north west)
+       {Un agente que aprende jugando un Pokémon\\ y llega mejor preparado al siguiente};
+  \node[text=pkdark, font=\large\bfseries] at ([yshift=-6.1cm]current page.north) {Cristóbal Moraga --- Rol USM 202130008-2};
+  \node[text=pkgray] at ([yshift=-6.7cm]current page.north) {IPD434 Seminario de Soft Computing --- UTFSM --- Diciembre 2026};
+  \node[text=pkblue, font=\small] at ([yshift=-7.4cm]current page.north) {github.com/crismoraga/ARES-PKMN (rama ipd434)};
+\end{tikzpicture}
+\end{frame}
+
+\begin{frame}{Menú}
+\centering
+\begin{tikzpicture}
+  \node[draw=boxblue, line width=2.5pt, double=white, double distance=1.5pt, rounded corners=6pt, fill=white,
+        inner sep=12pt, text width=8cm, font=\large\bfseries, align=left] {%
+   \textcolor{pkred}{$\blacktriangleright$} INTRODUCCIÓN \\[4pt]
+   \hphantom{$\blacktriangleright$} LA PROPUESTA \\[4pt]
+   \hphantom{$\blacktriangleright$} CÓMO SE MIDE \\[4pt]
+   \hphantom{$\blacktriangleright$} DEMO \\[4pt]
+   \hphantom{$\blacktriangleright$} RESULTADOS \\[4pt]
+   \hphantom{$\blacktriangleright$} LIMITACIONES \\[4pt]
+   \hphantom{$\blacktriangleright$} CONCLUSIONES};
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================ INTRODUCCIÓN
+\seccion{¡Apareció un PROBLEMA salvaje!}{Introducción}{¿Qué es un agente que juega Pokémon y qué existe hoy?}
+
+\begin{frame}{¿Qué es un agente que juega Pokémon?}
+\centering
+\begin{tikzpicture}[>=Stealth]
+  \node[draw=pkdark, line width=1.5pt, rounded corners, fill=white, inner sep=3pt] (s) {\includegraphics[width=3.4cm]{figs/shot_rojo_battle.png}};
+  \node[draw=pkred, line width=2pt, rounded corners, fill=white, minimum width=3cm, minimum height=1.6cm, right=1.6cm of s, align=center, font=\bfseries] (a) {AGENTE\\[-1pt]{\normalfont\small decide}};
+  \node[draw=pkblue, line width=2pt, rounded corners, fill=white, minimum width=2.6cm, minimum height=1.6cm, right=1.6cm of a, align=center, font=\bfseries] (b) {BOTONES\\[-1pt]{\normalfont\small A, B, cruceta, START}};
+  \draw[->, line width=2pt, pkdark] (s) -- node[above, font=\small]{observa} (a);
+  \draw[->, line width=2pt, pkdark] (a) -- node[above, font=\small]{actúa} (b);
+  \draw[->, line width=2pt, pkdark, rounded corners] (b.south) -- ++(0,-1.0) -| node[pos=0.25, below, font=\small]{el juego responde con una nueva pantalla} (s.south);
+\end{tikzpicture}
+\vspace{0.3cm}
+
+\dlg[0.85\linewidth]{Un programa que \textbf{mira el juego y aprieta botones} para lograr metas: avanzar, explorar, combatir, capturar. Aprende por \textbf{prueba y error} (aprendizaje por refuerzo).}
+\end{frame}
+
+\begin{frame}{¿Qué existe hoy?}
+\begin{columns}[T]
+\column{0.32\textwidth}
+\card{pkblue}{Aprendizaje por refuerzo}{PPO en \emph{Pokémon Red} (Whidden 2023; PokeRL 2025). Una red aprende a explorar \textbf{un} juego con recompensas diseñadas a mano.}
+\column{0.32\textwidth}
+\card{pkred}{LLM + \emph{harness}}{\emph{Gemini / Claude Plays Pokémon} (2025). Terminan juegos con mapas, \emph{pathfinders} y la RAM traducida a texto.}
+\column{0.32\textwidth}
+\card{pkgreen}{Bots de combate}{PokéChamp, Metamon, PokéLLMon. Solo el combate, en un simulador y en un formato fijo.}
+\end{columns}
+\vspace{0.5cm}
+\centering
+\dlg[0.8\linewidth]{En 72 trabajos revisados, \textbf{ninguno entrena en un juego y se evalúa en otro}.}
+\end{frame}
+
+\begin{frame}{Sus limitantes}
+\centering\small\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{L{4.6cm}C{1.9cm}C{2.2cm}C{2.2cm}C{1.9cm}}
+\toprule
+ & \textbf{RL (Red)} & \textbf{LLM+harness} & \textbf{Bots combate} & \textbf{\textcolor{pkred}{ARES-U}} \\
+\midrule
+Solo ve la pantalla (sin RAM) & \no & \no & \no & \yes \\
+Juega varios juegos y consolas & \no & \yes & \no & \yes \\
+Aprende de un juego para el siguiente & \no & \no & \no & \yes \\
+Comparación medida con línea base & parcial & \no & \yes & \yes \\
+Sin scripts ni reglas del juego a mano & \no & \no & \yes & \yes \\
+\bottomrule
+\end{tabular}
+\vspace{0.3cm}
+
+\small Los LLM no actualizan nada entre partidas: el mismo error se repite en cada juego.
+\end{frame}
+
+\begin{frame}{¿Por qué no sirven en un juego nuevo?}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\card{pkred}{Dependen de la RAM}{La posición, el mapa o el equipo están en \textbf{direcciones distintas en cada juego} (incluso entre idiomas: Rojo en español está desplazado 5 bytes). Desde Gen 3 cambian en cada partida (punteros).}
+\vspace{0.2cm}
+
+\card{pkblue}{Recompensas y scripts a mano}{Decenas de términos específicos (medallas, mapas clave, eventos), partidas guardadas y atajos escritos para \emph{ese} juego.}
+\column{0.46\textwidth}
+\figgen{e3_montage.png}{\textwidth}
+\centering\scriptsize Un mismo concepto, ocho pantallas distintas: GB, GBC, GBA, DS.
+\end{columns}
+\end{frame}
+
+% ============================================================ PROPUESTA
+\seccion{¡Elegiste a ARES-U!}{La propuesta}{Jugar como una persona: mirar, probar, recordar y reutilizar}
+
+\begin{frame}{La idea}
+\begin{columns}[c]
+\column{0.52\textwidth}
+\dlg{Una persona que terminó Rojo \textbf{no parte de cero} en Cristal: ya sabe que A confirma, que el agua vence al fuego y cómo se ve un combate.}
+\vspace{0.3cm}
+
+\dlg{ARES-U intenta lo mismo: \textbf{solo pantalla y botones}, y lo aprendido en un juego \textbf{se reutiliza} en el siguiente, \textbf{midiendo} si de verdad ayuda.}
+\column{0.44\textwidth}
+\centering
+\begin{tikzpicture}[node distance=0.3cm, every node/.style={draw=pkdark, line width=1.2pt, rounded corners, fill=white, minimum width=4.6cm, font=\small\bfseries}]
+\node (g1) {Gen 1 --- Rojo (GB)};
+\node[below=of g1] (g2) {Gen 2 --- Cristal (GBC)};
+\node[below=of g2] (g3) {Gen 3 --- R.\ Fuego, Esmeralda (GBA)};
+\node[below=of g3] (g4) {Gen 4 --- Platino, HeartGold (DS)};
+\node[below=of g4] (g5) {Gen 5 --- Negro, Negro 2 (DS)};
+\foreach \a/\b in {g1/g2,g2/g3,g3/g4,g4/g5} \draw[->, line width=2pt, draw=pkred] (\a) -- (\b);
+\end{tikzpicture}
+
+\scriptsize 8 juegos, 4 consolas, 5 generaciones
+\end{columns}
+\end{frame}
+
+\begin{frame}{Arquitectura}
+\centering
+\resizebox{!}{0.62\textheight}{%
+\begin{tikzpicture}[>=Stealth, box/.style={draw, line width=1.5pt, rounded corners=4pt, fill=white, align=center, minimum height=1.3cm, font=\small}]
+  \node[box, draw=pkdark, minimum width=2.6cm] (scr) {\textbf{Pantalla}\\RGB nativo};
+  \node[box, draw=pkblue, right=0.8cm of scr, minimum width=3.2cm] (vis) {\textbf{Visión genérica}\\cámara, texto, menús,\\barras de PS};
+  \node[box, draw=pkred, right=1.0cm of vis, minimum width=3.6cm, yshift=1.7cm] (kb) {\textbf{Base de conocimiento}\\interfaz: qué hace\\cada botón};
+  \node[box, draw=pkblue, right=1.0cm of vis, minimum width=3.6cm] (cnn) {\textbf{Red CNN + PPO}\\explorar y\\combatir};
+  \node[box, draw=pkgreen, right=1.0cm of vis, minimum width=3.6cm, yshift=-1.7cm] (tr) {\textbf{Transformer}\\reglas de combate\\(tipos, estadísticas)};
+  \node[box, draw=pkdark, right=1.0cm of cnn, minimum width=2.4cm] (btn) {\textbf{Botones}};
+  \draw[->, line width=1.8pt] (scr) -- (vis);
+  \foreach \n in {kb,cnn,tr} {\draw[->, line width=1.8pt] (vis.east) -- (\n.west); \draw[->, line width=1.8pt] (\n.east) -- (btn.west);}
+  \node[draw=pkyellow!80!black, line width=1.5pt, fill=pkyellow!30, rounded corners, font=\small, above=0.25cm of kb] {se transfiere de juego en juego};
+\end{tikzpicture}}
+\vspace{0.1cm}
+
+\small Cada partida queda grabada como su lista de botones y se puede \textbf{repetir exactamente}.
+\end{frame}
+
+\begin{frame}{Pieza 1 --- Base de conocimiento (la interfaz)}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\card{pkred}{Qué aprende, solo mirando}{%
+\begin{itemize}
+\item Qué hace cada botón en cada tipo de pantalla (avanza texto, abre menú, mueve).
+\item Cómo se ve un menú, un diálogo, un combate.
+\item Tamaño de la casilla del mapa.
+\end{itemize}}
+\column{0.46\textwidth}
+\card{pkblue}{Cómo la reutiliza}{%
+Entra como una \textbf{creencia acotada}: lo aprendido antes pesa como si se hubiera probado solo 6 veces (misma consola) o 2 (otra consola), así unas pocas pruebas en el juego nuevo bastan para corregirlo; en el juego nuevo \textbf{se vuelve a probar todo} y la evidencia nueva manda.}
+\vspace{0.3cm}
+
+\dlg{Copiarla entera: \textbf{63\% más lento}. Acotada: \textbf{12\% más rápido}.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Pieza 2 --- Redes neuronales}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\card{pkblue}{CNN + PPO (desde píxeles)}{%
+4 pantallas en gris $84{\times}84$ $\rightarrow$ red convolucional $\rightarrow$ 9 botones.\\[3pt]
+\textbf{Explorar}: aprende en GBA y sigue un currículo Rojo $\rightarrow$ Cristal $\rightarrow$ Esmeralda $\rightarrow$ Platino $\rightarrow$ Negro.\\[3pt]
+\textbf{Combate}: se ajusta con PPO premiando \emph{bajar la barra de PS rival}, vista en píxeles.}
+\column{0.46\textwidth}
+\card{pkgreen}{Transformer de combate}{%
+Cada Pokémon y cada ataque son \textbf{atributos} (tipos, estadísticas, PS, potencia), \textbf{sin nombres}.\\[3pt]
+Aprende \emph{reglas} (agua $>$ fuego) en vez de memorizar especies: sirve en generaciones que nunca vio.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Cómo aprende el agente: PPO en 4 pasos}
+\begin{columns}[c]
+\column{0.5\textwidth}
+\centering
+\begin{tikzpicture}[>=Stealth, node distance=0.18cm, b/.style={draw, line width=1.5pt, rounded corners=4pt, fill=white, align=left, text width=6.2cm, inner sep=3pt, font=\footnotesize}]
+\node[b, draw=pkblue] (a) {\textbf{1. Mira y elige.} La red ve la pantalla y da una \textbf{probabilidad} a cada botón; elige uno.};
+\node[b, draw=pkgreen, below=of a] (b) {\textbf{2. Recibe una nota.} Según lo que pasó en la pantalla (tabla de la derecha).};
+\node[b, draw=pkyellow!80!black, below=of b] (c) {\textbf{3. Compara.} ¿Le fue mejor o peor de lo que \emph{esperaba}? (la red también estima cuánto espera ganar).};
+\node[b, draw=pkred, below=of c] (d) {\textbf{4. Ajusta.} Sube la probabilidad de lo que salió mejor de lo esperado, \textbf{poco a poco} (PPO limita cada cambio).};
+\foreach \x/\y in {a/b,b/c,c/d} \draw[->, line width=1.6pt] (\x) -- (\y);
+\end{tikzpicture}
+\column{0.46\textwidth}
+\centering\small\renewcommand{\arraystretch}{1.35}
+\begin{tabular}{L{3.5cm}c}
+\toprule
+\textbf{Lo que ve en pantalla} & \textbf{Nota} \\
+\midrule
+baja la barra de PS rival & \textcolor{pkgreen}{\textbf{$+$}} \\
+la barra rival se vacía (lo derrota) & \textcolor{pkgreen}{\textbf{$++$}} \\
+baja su propia barra de PS & \textcolor{pkred}{\textbf{$-$}} \\
+su Pokémon se debilita & \textcolor{pkred}{\textbf{$--$}} \\
+\bottomrule
+\end{tabular}
+\vspace{0.3cm}
+
+\dlg{Nadie le dice qué botón apretar: \textbf{lo descubre} repitiendo este ciclo miles de veces.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Pieza 3 --- Evolución de la población}
+\centering
+\begin{tikzpicture}[node distance=0.9cm and 2.2cm, >=Stealth, b/.style={draw, line width=2pt, rounded corners=5pt, fill=white, minimum width=3.6cm, minimum height=1.2cm, align=center, font=\small}]
+\node[b, draw=pkred] (p) {\textbf{Proponer}\\4 hijos mutados};
+\node[b, draw=pkyellow!80!black, right=of p] (c) {\textbf{Combatir}\\torneo, Elo};
+\node[b, draw=pkgreen, below=of c] (f) {\textbf{Fusionar}\\sopa de pesos / destilación};
+\node[b, draw=pkblue, below=of p] (h) {\textbf{Heredar}\\padre de la siguiente};
+\draw[->, line width=2pt] (p) -- (c); \draw[->, line width=2pt] (c) -- (f); \draw[->, line width=2pt] (f) -- (h); \draw[->, line width=2pt] (h) -- node[left, font=\small]{nueva generación} (p);
+\end{tikzpicture}
+\vspace{0.4cm}
+
+\dlg[0.8\linewidth]{Computación evolutiva: selección por torneo, mutación de hiperparámetros, elitismo y fusión de la población.}
+\end{frame}
+
+\begin{frame}{Qué se usa del curso}
+\begin{columns}[T]
+\column{0.24\textwidth}
+\card{pkblue}{Redes neuronales}{CNN que ve la pantalla; Transformer de combate.}
+\column{0.24\textwidth}
+\card{pkred}{Aprendizaje por refuerzo}{PPO en todos los agentes; DQN del curso como comparación.}
+\column{0.24\textwidth}
+\card{pkgreen}{Transferencia}{De un juego al siguiente: currículo y base de conocimiento.}
+\column{0.24\textwidth}
+\card{pkyellow!80!black}{Computación evolutiva}{Torneo, mutación, elitismo y fusión de una población.}
+\end{columns}
+\vspace{0.6cm}
+\centering\dlg[0.8\linewidth]{\large Cuatro técnicas de soft computing trabajando juntas en un mismo agente.}
+\end{frame}
+
+\begin{frame}{Cómo se entrenó: cuatro etapas}
+\centering\footnotesize\renewcommand{\arraystretch}{1.2}\setlength{\tabcolsep}{4pt}
+\begin{tabular}{L{2.4cm}L{2.2cm}L{3.4cm}L{3.3cm}L{2.1cm}}
+\toprule
+\textbf{Etapa} & \textbf{Modelo} & \textbf{Qué ve y qué premia} & \textbf{Datos} & \textbf{Costo} \\
+\midrule
+\textcolor{pkgreen}{\textbf{1. Reglas de combate}} & Transformer + PPO & atributos de cada Pokémon y ataque; premio = ganar & combates contra sí mismo y una liga de rivales, solo especies Gen 1 & 6 millones de decisiones \\
+\textcolor{pkblue}{\textbf{2. Explorar}} & CNN + PPO & pantalla en gris; premio = ver pantallas nuevas & GBA, luego Rojo $\rightarrow$ Cristal $\rightarrow$ Esmeralda $\rightarrow$ Platino $\rightarrow$ Negro & 30 mil pasos por juego \\
+\textcolor{pkred}{\textbf{3. Interfaz}} & base de conocimiento & pantalla; anota qué hizo cada botón & 8 juegos en cadena, 10 semillas & minutos por juego \\
+\textcolor{pkblue}{\textbf{4. Combatir en el juego}} & la CNN de la etapa 2 + PPO & pantalla; premio = bajar la barra de PS rival, castigo = perder PS propios & partidas guardadas con el primer Pokémon (Rojo, Cristal, R.\ Fuego) & 300 mil pasos, 90 min en GPU \\
+\bottomrule
+\end{tabular}
+\end{frame}
+
+\begin{frame}{Cómo se entrenó: la red de combate en el juego}
+\begin{columns}[c]
+\column{0.5\textwidth}
+\centering
+\begin{tikzpicture}[>=Stealth, node distance=0.28cm, b/.style={draw, line width=1.5pt, rounded corners=4pt, fill=white, align=center, text width=5.6cm, inner sep=4pt, font=\small}]
+\node[b, draw=pkdark] (e) {\textbf{1.} 14 juegos en paralelo desde partidas guardadas};
+\node[b, draw=pkblue, below=of e] (o) {\textbf{2.} Observa 4 pantallas en gris $84{\times}84$};
+\node[b, draw=pkred, below=of o] (n) {\textbf{3.} La red CNN elige uno de 9 botones};
+\node[b, draw=pkgreen, below=of n] (r) {\textbf{4.} Recompensa: barra rival baja $+$, barra propia baja $-$};
+\node[b, draw=pkyellow!80!black, below=of r] (u) {\textbf{5.} PPO en la GPU ajusta la red y se repite};
+\foreach \a/\b in {e/o,o/n,n/r,r/u} \draw[->, line width=1.6pt] (\a) -- (\b);
+\end{tikzpicture}
+\column{0.46\textwidth}
+\figgen{s_train_damage.png}{\textwidth}
+\footnotesize Parte de la red que ya exploraba 5 juegos.\\[2pt]
+\textbf{Eje vertical}: cuánto baja la barra de PS rival en un episodio de $\sim$100 s; \textbf{1 = un Pokémon rival derrotado}. Pasa de $\sim$0,6 a $\sim$2: de media barra a dos rivales por episodio.
+\end{columns}
+\end{frame}
+
+% ============================================================ CÓMO SE MIDE
+\seccion{¡Un BENCHMARK salvaje apareció!}{Cómo se mide}{Comparativa justa, fijada antes de correr}
+
+\begin{frame}{Un banco de prueba justo}
+\begin{columns}[T]
+\column{0.32\textwidth}
+\card{pkblue}{Mismas condiciones}{Mismo punto de partida, semilla, presupuesto y ritmo de botones para todas las técnicas. Medición automática.}
+\column{0.32\textwidth}
+\card{pkred}{Líneas base}{Azar, heurística \emph{siempre A}, PPO sin ajustar, DQN del curso, el mismo agente \emph{sin} conocimiento previo.}
+\column{0.32\textwidth}
+\card{pkgreen}{Sin hacer trampa}{Hipótesis fijadas en \texttt{git} antes de correr. Juegos de DS y semillas nuevas como prueba nunca usada para diseñar.}
+\end{columns}
+\vspace{0.25cm}
+\centering\small\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{lL{5.2cm}L{5.0cm}}
+\toprule
+\textbf{Tarea} & \textbf{Desde} & \textbf{Mide} \\
+\midrule
+T1 interfaz & encendido & tiempo hasta caminar en el mundo \\
+T2 exploración & primer pueblo & casillas distintas visitadas \\
+T3 combate & \textbf{punto de control con el primer Pokémon} & combates ganados, tiempo hasta ganar, Elo \\
+\bottomrule
+\end{tabular}
+\end{frame}
+
+\begin{frame}{Hipótesis (fijadas antes de correr)}
+\centering\small
+\begin{tabular}{C{4.2cm}C{4.2cm}C{4.2cm}}
+\dlg[4.2cm]{\textbf{H1} El combate aprendido en Gen 1 sirve con especies de Gen 3 nunca vistas.} &
+\dlg[4.2cm]{\textbf{H2} Describir por atributos supera al DQN del curso.} &
+\dlg[4.2cm]{\textbf{H3} Lo aprendido en juegos anteriores acelera el siguiente.} \\[0.15cm]
+\dlg[4.2cm]{\textbf{H4} También en DS, nunca usados para diseñar.} &
+\dlg[4.2cm]{\textbf{H5} Fusionar 7 juegos aprendidos por separado también ayuda.} &
+\dlg[4.2cm]{\textbf{H6} Lo heredado mejora la exploración del mundo.} \\[0.15cm]
+\dlg[4.2cm]{\textbf{H7} Una segunda vuelta por la saga mejora a la primera.} &
+\dlg[4.2cm]{\textbf{H8} Entrenar la red para combatir mejora, también en juegos no vistos.} &
+\dlg[4.2cm]{\textbf{H9} Una población que evoluciona supera a un solo modelo con igual cómputo.} \\
+\end{tabular}
+\end{frame}
+
+% ============================================================ DEMO
+\seccion{¡ARES-U usó DEMO!}{Demostración}{Mismo agente, misma semilla: sin y con lo aprendido antes}
+
+\begin{frame}{Demo: ARES-U en acción}
+\begin{columns}[c]
+\column{0.62\textwidth}
+\centering
+\href{run:media/demo_ares_u.mp4}{\includegraphics[width=\linewidth]{figs/demo_highlights.png}}
+\column{0.36\textwidth}
+\dlg{Cuatro partes, una por resultado: \textbf{transfiere} a juegos nuevos, \textbf{explora} mejor que el azar, sabe \textbf{qué no funciona} contra qué y \textbf{gana combates}.}
+\vspace{0.3cm}
+
+\centering\large\href{run:media/demo_ares_u.mp4}{\textcolor{pkblue}{\textbf{$\blacktriangleright$ Ver video (3:30)}}}\\[0.3cm]
+\href{run:media/gira_saga.mp4}{\textcolor{pkblue}{\textbf{$\blacktriangleright$ Gira por los 8 juegos (3:00)}}}
+\end{columns}
+\end{frame}
+
+% ============================================================ RESULTADOS
+\seccion{¡Los RESULTADOS son súper eficaces!}{Resultados}{Benchmarks, métricas y comparativas}
+
+\begin{frame}{Cómo leer los resultados}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\card{pkblue}{Partida}{Un juego con una semilla (la semilla fija las decisiones al azar). Comparamos la misma partida con y sin la mejora: ``mejor en 41 de 70'' cuenta partidas.}
+\vspace{0.15cm}
+
+\card{pkred}{Valor $p$}{Probabilidad de ver una diferencia así por pura suerte. $p<0{,}05$: la diferencia es real (no casualidad).}
+\column{0.48\textwidth}
+\card{pkgreen}{Contra Greedy}{Greedy es una heurística que siempre usa el ataque que más daño hace. Puntaje = fracción de combates ganados contra ella; 0,5 = empate.}
+\vspace{0.15cm}
+
+\card{pkyellow!80!black}{Elo}{Como en ajedrez: cada técnica ``juega'' contra las otras en la misma partida; gana quien logra más. Más alto = mejor.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Combate: reglas que sirven en otra generación (H1, H2)}
+\begin{columns}[c]
+\column{0.56\textwidth}
+\figgen{s_combat_gen3.png}{\textwidth}
+\column{0.4\textwidth}
+\centering\bignum{pkred}{\val{EonePpoGreedyGenThree}}\\
+\small fracción de combates ganados por el Transformer contra la heurística Greedy (0,5 = empate), con especies de Gen 3 \textbf{nunca vistas}\\[0.3cm]
+\dlg{H1 \yes\ ($p_{\text{Holm}}=\val{EoneHOneGenThreeP}$)\\ H2 \yes\ supera al DQN del curso.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Combate: nociones de tipos}
+\begin{columns}[c]
+\column{0.56\textwidth}
+\figgen{s_combat_types.png}{\textwidth}
+\column{0.4\textwidth}
+\centering\bignum{pkred}{20$\times$}\\
+\small menos ataques contra una inmunidad que el azar, en especies que nunca vio\\[0.3cm]
+\dlg{Aprendió \emph{qué no funciona} contra qué, no los nombres de los Pokémon.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Interfaz: lo aprendido acelera el juego siguiente (H3, H4)}
+\begin{columns}[c]
+\column{0.62\textwidth}
+\figgen{s_interface.png}{\textwidth}
+\column{0.35\textwidth}
+\centering\bignum{pkgreen}{$-12\%$}\\
+\small menos tiempo hasta caminar en el mundo (mediana)\\de 70 partidas: \val{PxChainBetter} más rápidas, \val{PxChainWorse} más lentas ($p=\val{PxChainP}$)\\[0.25cm]
+\dlg{H3 \yes\quad H4 \yes\ en DS no vistos ($p=\val{PxChainDsP}$).}
+\end{columns}
+\end{frame}
+
+\begin{frame}{La clave: transferir con medida (H5)}
+\begin{columns}[c]
+\column{0.5\textwidth}
+\figgen{s_naive.png}{\textwidth}
+\column{0.46\textwidth}
+\dlg{\textbf{Copiar todo} lo aprendido en otras consolas: miles de intentos ajenos ahogan lo nuevo. En Rojo Fuego apretaba B en los menús porque en otros juegos B ``servía''.}
+\vspace{0.2cm}
+
+\dlg{\textbf{Creencia acotada}: guía las primeras pruebas y deja mandar a la evidencia del juego actual.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Combate en el juego: la red entrenada gana más}
+\begin{columns}[c]
+\column{0.6\textwidth}
+\figgen{s_t3_trainers.png}{\textwidth}
+\column{0.38\textwidth}
+\dlg{La red de ARES-U entrenada para combatir gana el rival de Rojo \textbf{6 de 10} veces: ninguna otra técnica lo logró.}
+\vspace{0.15cm}
+
+\dlg{Gana \textbf{100\%} de los entrenadores fáciles, igual que la mejor heurística, y es la técnica con \textbf{mayor Elo}.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Benchmark completo de combate (9 puntos $\times$ 10 semillas)}
+\centering\small
+\resizebox{0.85\textwidth}{!}{\inputgen{tab_t3.tex}}
+\vspace{0.3cm}
+
+\dlg[0.85\linewidth]{\small\textbf{CP-B ganados}: combates contra entrenador o rival ganados, de 40 (4 puntos $\times$ 10 semillas). \textbf{s hasta ganar}: segundos de juego (mediana). \textbf{CP-A superados}: combates salvajes terminados sin perder, por episodio de 6,7 min. \textbf{Elo}: puntaje tipo ajedrez a partir de duelos entre técnicas en la misma partida; más alto = gana más duelos.}
+\end{frame}
+
+\begin{frame}{Entrenar la red de combate funciona (H8)}
+\centering
+\figgen{s_ppo_ft.png}{0.55\textwidth}
+\vspace{0.1cm}
+
+\begin{columns}[T]
+\column{0.6\textwidth}
+\dlg{\small En los juegos de entrenamiento supera a la red sin entrenar en \textbf{37 de 60 partidas} (peor solo en 8; $p<10^{-4}$). Es la \textbf{mejor técnica del benchmark} (Elo 1606).}
+\column{0.36\textwidth}
+\dlg{\small Siguiente nivel: que esa mejora llegue a juegos de \textbf{otra consola}.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Lo que se logró}
+\centering\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{lL{10cm}c}
+\toprule
+H1 & El combate aprendido en Gen 1 sirve con especies de Gen 3 nunca vistas & \yes \\
+H2 & Describir por atributos supera al DQN del curso & \yes \\
+H3 & Lo aprendido en juegos anteriores acelera el siguiente & \yes \\
+H4 & También en Nintendo DS, nunca usada para diseñar & \yes \\
+H8 & Entrenar la red para combatir la convierte en la mejor técnica & \yes \\
+\bottomrule
+\end{tabular}
+\vspace{0.4cm}
+
+\dlg[0.85\linewidth]{Además, las pruebas mostraron \textbf{cómo} transferir bien (H5--H7, H9): lo común a la saga se reutiliza; lo propio de cada juego se vuelve a aprender.}
+\end{frame}
+
+% ============================================================ LIMITACIONES
+\seccion{¡ARES-U aprendió algo nuevo!}{Aprendizajes y limitaciones}{Lo que las pruebas enseñaron}
+
+\begin{frame}{Aprendizajes}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\card{pkblue}{Transferir con medida}{Copiar todo lo aprendido estorba; como \textbf{creencia acotada} acelera un 12\%. Lo mismo hace una persona: confía en lo que sabe, pero lo verifica.}
+\vspace{0.15cm}
+
+\card{pkgreen}{Qué se transfiere}{La interfaz y las reglas de combate (comunes a la saga) sí; las rutas de cada juego no: se reaprenden.}
+\column{0.46\textwidth}
+\card{pkred}{Medir bien}{Revisar el propio benchmark detectó que una métrica premiaba la velocidad; se corrigió para comparar calidad de juego.}
+\vspace{0.15cm}
+
+\card{pkyellow!80!black}{Las redes son la clave del combate}{La red que ve la pantalla aprende a combatir; las reglas de botones solas no bastan.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Limitaciones}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\begin{itemize}
+\item Aún no termina juegos ni llega solo al gimnasio: el combate se evalúa desde partidas guardadas.
+\item La red de combate rinde mejor en las consolas donde entrenó.
+\end{itemize}
+\column{0.46\textwidth}
+\begin{itemize}
+\item El Transformer de combate aún corre en simulador.
+\item La Nintendo DS es lenta de emular: menos partidas de prueba.
+\end{itemize}
+\end{columns}
+\end{frame}
+
+
+
+\begin{frame}{Próximos pasos}
+\centering
+\begin{tikzpicture}[node distance=0.5cm, s/.style={draw=pkblue, line width=1.8pt, rounded corners, fill=white, text width=4cm, align=center, minimum height=2.2cm, font=\small}]
+\node[s] (a) {\textbf{Leer el combate desde la pantalla}\\y usar el Transformer de combate en el juego};
+\node[s, right=of a] (b) {\textbf{Entrenar con más juegos}\\para que la red de combate generalice};
+\node[s, right=of b] (c) {\textbf{Creencia con confianza creciente}\\cuando varios juegos coinciden};
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================ CONCLUSIONES
+\seccion{¡ARES-U subió de nivel!}{Conclusiones}{}
+
+\begin{frame}{Conclusiones}
+\begin{columns}[c]
+\column{0.64\textwidth}
+\begin{itemize}
+\item Un mismo agente juega \textbf{8 juegos de 5 generaciones} viendo solo la pantalla.
+\item Lo \textbf{común a la saga} se transfiere: la interfaz (más rápido en juegos nunca vistos) y las reglas de combate (Gen 3 desde Gen 1).
+\item La red entrenada para combatir desde la pantalla es la \textbf{mejor técnica} del benchmark y gana combates que ninguna otra gana.
+\item Todo se midió con hipótesis fijadas antes, líneas base y partidas que se pueden repetir exactamente.
+\item Próximo nivel: más juegos de entrenamiento y llevar el Transformer de combate al juego real.
+\end{itemize}
+\column{0.32\textwidth}
+\centering\pokeball{1.5}
+\end{columns}
+\end{frame}
+
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \fill[pkred] (current page.north west) rectangle ([yshift=-4.5cm]current page.north east);
+  \fill[white] ([yshift=-4.5cm]current page.north west) rectangle (current page.south east);
+  \fill[pkdark] ([yshift=-4.3cm]current page.north west) rectangle ([yshift=-4.75cm]current page.north east);
+  \node at ([yshift=-4.52cm]current page.north) {\pokeball{1.0}};
+  \node[text=white, font=\fontsize{36}{40}\selectfont\bfseries] at ([yshift=-2.0cm]current page.north) {¡Gracias!};
+  \node[draw=boxblue, line width=2.5pt, double=white, double distance=1.5pt, rounded corners=6pt, fill=white,
+        text width=10cm, inner sep=10pt, align=center, font=\large] at ([yshift=-6.6cm]current page.north)
+        {¿Preguntas?\\[3pt]{\small github.com/crismoraga/ARES-PKMN --- rama ipd434}};
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================ ANEXO
+\begin{frame}{Anexo --- Los experimentos}
+\centering\small\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{lL{12cm}}
+\toprule
+E1 & Reglas de combate: Transformer entrenado con especies de Gen 1, probado en Gen 2 y 3 \\
+E2 & Exploración desde píxeles en Esmeralda (piloto) \\
+E3 & Exploración: la red de GBA probada en otras consolas sin reentrenar \\
+E4 & Currículo de exploración Rojo $\rightarrow$ Cristal $\rightarrow$ Esmeralda $\rightarrow$ Platino $\rightarrow$ Negro \\
+E5 & Evolución de la población (torneo, fusión, herencia) \\
+E6 & Premio por ``cambiar de lugar'' (fundido a negro) \\
+E7 & Base de conocimiento de la interfaz (T1 encendido $\rightarrow$ mundo, T2 exploración) \\
+T3 & Combate desde puntos de control: CP-A salvaje, CP-B entrenador o rival \\
+\bottomrule
+\end{tabular}
+\end{frame}
+
+\begin{frame}{Anexo --- Tablero de veredictos (1/4)}
+\centering\scriptsize\renewcommand{\arraystretch}{1.05}\inputgen{tab_score_a.tex}
+\end{frame}
+\begin{frame}{Anexo --- Tablero de veredictos (2/4)}
+\centering\scriptsize\renewcommand{\arraystretch}{1.05}\inputgen{tab_score_b.tex}
+\end{frame}
+\begin{frame}{Anexo --- Tablero de veredictos (3/4)}
+\centering\scriptsize\renewcommand{\arraystretch}{1.05}\inputgen{tab_score_c.tex}
+\end{frame}
+\begin{frame}{Anexo --- Tablero de veredictos (4/4)}
+\centering\scriptsize\renewcommand{\arraystretch}{1.05}\inputgen{tab_score_d.tex}
+\end{frame}
+
+\end{document}

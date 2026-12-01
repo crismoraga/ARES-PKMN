@@ -27,6 +27,12 @@ LEARNING_TASKS = frozenset({"Task_InputHandler_SelectOrForgetMove", "Task_Handle
 # Fewer animation and prompt frames per battle; nothing about gameplay changes.
 OPTION_TARGETS = {0: 2, 1: 1, 2: 1}
 _OPTIONS_TIMEOUT = 4000
+_SWAP_TIMEOUT = 3000
+
+
+def choice_menu_open(tasks: set[str]) -> bool:
+    """A script multichoice box (several cursor steps) is waiting for this controller's answer."""
+    return any("Multichoice" in task or "MultiChoice" in task for task in tasks)
 
 
 @dataclass(frozen=True)
@@ -93,11 +99,60 @@ class FieldMenuController:
                                   if name.startswith("MOVEMENT_TYPE_WALK_SEQUENCE_")}
         self._interaction_wait: tuple[int, int, int, int, int, int] | None = None
         self._interaction_retry_after = 0
+        # Party reorder through START > POKEMON > SWITCH: (source, destination, source pid).
+        self.swap_request: tuple[int, int, int] | None = None
+        self._swap_stage = "open"
+        self._swap_started = 0
 
     @property
     def busy(self) -> bool:
         """Whether HM navigation, option setup or returning from a native screen is pending."""
-        return self.pending is not None or self._closing or self.options_pending
+        return self.pending is not None or self._closing or self.options_pending or self.swap_request is not None
+
+    def request_party_swap(self, source: int, destination: int) -> None:
+        """Reorder the party with the native party menu's SWITCH (no RAM writes)."""
+        if self.busy:
+            raise RuntimeError("A previous field operation is still pending")
+        party = self.bridge.get_decrypted_player_party()
+        if not (0 <= source < len(party) and 0 <= destination < len(party)) or source == destination:
+            raise ValueError("Invalid party swap slots")
+        self.swap_request = (source, destination, int(party[source]["pid"]))
+        self._swap_stage, self._swap_started = "open", self.bridge.frame_count
+        self.last_result = "swap_pending"
+
+    def _switch_action_row(self) -> int | None:
+        """Row of SWITCH (MENU_SWITCH = 1) in the open party action list (field moves come first)."""
+        internal = self.bridge.read_u32(self._address("sPartyMenuInternal"))
+        if not 0x02000000 <= internal <= 0x0203FFFF:
+            return None
+        count = self.bridge.read_u8(internal + 23)
+        actions = self.bridge.read_memory(internal + 15, 8)
+        if not 1 <= count <= 8 or 1 not in actions[:count]:
+            return None
+        return list(actions[:count]).index(1)
+
+    def _swap_key(self, tasks: set[str], field: bool) -> int:
+        """One key toward the requested SWITCH; the caller already checked completion."""
+        assert self.swap_request is not None
+        source, destination, _ = self.swap_request
+        if any("StartMenu" in task for task in tasks):
+            return self._start_key(1)  # POKEMON is native action 1 in both games.
+        if "Task_HandleSelectionMenuInput" in tasks:
+            row = self._switch_action_row()
+            if row is None:
+                return 0
+            key = self._choice_key(row)
+            if key == self.bridge.KEY_A:
+                self._swap_stage = "target"
+            return key
+        if "Task_HandleChooseMonInput" in tasks:
+            if self._swap_stage == "target":
+                # In switch mode the moving cursor is gPartyMenu.slotId2.
+                return self._vertical(self.bridge.read_u8(self._address("gPartyMenu") + 10), destination)
+            return self._vertical(self.bridge.read_u8(self._address("gPartyMenu") + 9), source)
+        if field and self.bridge.is_hardware_ready():
+            return self.bridge.KEY_START
+        return 0
 
     def options_values(self) -> tuple[int, int, int]:
         """Saved (text speed, battle scene off, battle style) from SaveBlock2+0x14."""
@@ -224,6 +279,7 @@ class FieldMenuController:
     def cancel(self, reason: str = "cancelled") -> None:
         """Abandon a stalled request and close its UI through ordinary B keys."""
         self.pending = None
+        self.swap_request = None
         self._closing = True
         self.last_result = reason
 
@@ -783,10 +839,20 @@ class FieldMenuController:
                 self.last_result = "timeout"
             else:
                 party = self.bridge.get_decrypted_player_party()
-                if request.move in party[request.party_index]["moves"]:
+                # The party count byte can read short for one frame inside the party menu.
+                if request.party_index < len(party) and request.move in party[request.party_index]["moves"]:
                     self.pending = None
                     self._closing = True
                     self.last_result = "learned"
+        if self.swap_request is not None:
+            source, destination, pid = self.swap_request
+            party = self.bridge.get_decrypted_player_party()
+            if destination < len(party) and int(party[destination]["pid"]) == pid:
+                self.swap_request, self._closing = None, True
+                self.last_result = "swapped"
+            elif self.bridge.frame_count - self._swap_started > _SWAP_TIMEOUT:
+                self.swap_request, self._closing = None, True
+                self.last_result = "swap_timeout"
         if self.options_pending:
             # Success is only what SaveBlock2 holds after the native screen saved it.
             if self.options_optimal():
@@ -797,6 +863,11 @@ class FieldMenuController:
                 self._options_retry_after = self.bridge.frame_count + 200_000
                 self.last_result = "options_timeout"
         if self.bridge.frame_count % 8 >= 2:
+            if field and choice_menu_open(tasks):
+                # Hold the choice menu between our cursor steps: a None here lets the
+                # dialogue advancer press A on an intermediate row (Dewford Briney
+                # chose Slateport, row 1, on its way from default row 2 to Petalburg).
+                return 0
             return 0 if self.busy or not field else None
         pokenav = self._pokenav_key() if "okenav" in callback_name.lower() else None
         if pokenav is not None:
@@ -808,6 +879,8 @@ class FieldMenuController:
             return self.bridge.KEY_B if known_menu else 0
         if self.options_pending:
             return self._options_key(tasks, field)
+        if self.swap_request is not None:
+            return self._swap_key(tasks, field)
         if callback_name == "CB2_NamingScreen":
             pointer = self.bridge.read_u32(self._address("sNamingScreen"))
             if not 0x02000000 <= pointer <= 0x0203DFFF or self.bridge.read_u8(pointer + 0x1E10) != 2:

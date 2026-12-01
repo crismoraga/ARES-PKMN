@@ -732,6 +732,146 @@ def map_overlay(game: str, map_name: str, world: GateWorld | None) -> tuple[tupl
     return ()
 
 
+# ---------------------------------------------------------------------------
+# Toggle switches (Pokemon Mansion statues)
+
+@dataclass(frozen=True)
+class ToggleSwitch:
+    """An interact event that flips a flag the map's on-load overlay depends on.
+
+    Each Mansion statue runs ``SecretSwitch``: it sets the switch flag, or
+    clears it when already set, and redraws the barrier metatiles of every
+    floor to match. The flag is global, so one statue on any floor reshapes all
+    four: the 1F stairs to B1F stand behind barriers until some statue is used.
+    The statues are ``bg_event`` signs that answer only a player facing north,
+    so the press is made from the tile south of them (``facing_north``).
+    """
+    key: MapKey
+    map_name: str
+    xy: XY
+    script: str
+    flag: str
+    facing_north: bool = False
+
+
+class ToggledWorld:
+    """A world in which some flags are the opposite of what ``base`` observes.
+
+    Source plans use it to ask what a map looks like once a statue has been
+    pressed. Without a base (a planner with no RAM) a flag reads as clear
+    before it is toggled, as it does in a new game.
+    """
+
+    def __init__(self, base: GateWorld | None, toggled: frozenset[str]) -> None:
+        self.base = base
+        self.toggled = toggled
+
+    def flag(self, name: str) -> bool | None:
+        value = False if self.base is None else self.base.flag(name)
+        return None if value is None else value != (name in self.toggled)
+
+    def var(self, name: str) -> int | None:
+        return None if self.base is None else self.base.var(name)
+
+    def item_count(self, name: str) -> int | None:
+        return None if self.base is None else self.base.item_count(name)
+
+    def party_move_slot(self, name: str) -> int | None:
+        return None if self.base is None else self.base.party_move_slot(name)
+
+
+@lru_cache(maxsize=2)
+def toggle_switches_by_map(game: str) -> dict[MapKey, tuple[ToggleSwitch, ...]]:
+    """Interact events that both set and clear a flag some on-load overlay of their map tests."""
+    catalog = load_map_catalog(game)
+    result: dict[MapKey, tuple[ToggleSwitch, ...]] = {}
+    for name, rows in load_overlays(game).items():
+        key = catalog.by_name.get(name)
+        if key is None:
+            continue
+        overlay_flags = {str(literal[1]) for conditions, _ in rows for literal in conditions if literal[0] == "flag"}
+        found: list[ToggleSwitch] = []
+        for target in catalog.targets(name):
+            if target["action"] != "interact":
+                continue
+            effect = catalog.effects(str(target["script"]))
+            for flag in sorted(overlay_flags & effect.set_flags & effect.clear_flags):
+                found.append(ToggleSwitch(key, name, (int(target["x"]), int(target["y"])), str(target["script"]), flag,
+                                          target.get("player_facing_dir") == "BG_EVENT_PLAYER_FACING_NORTH"))
+        if found:
+            result[key] = tuple(sorted(found, key=lambda switch: switch.xy))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Card-key doors (Silph Co.)
+
+CARD_KEY_ITEM = "ITEM_CARD_KEY"
+CARD_DOOR_COST = 8.0  # per wall tile crossed: opening a door is a detour worth some steps
+_CARD_DOOR_SCRIPT = "EventScript_TryUnlockDoor"
+
+
+@dataclass(frozen=True)
+class CardDoor:
+    """A script-walled door that opens with an item: bg_event tiles that run the unlock script."""
+    key: MapKey
+    map_name: str
+    script: str
+    flag: str
+    tiles: tuple[XY, ...]
+
+
+@lru_cache(maxsize=2)
+def card_doors_by_map(game: str) -> dict[MapKey, tuple[CardDoor, ...]]:
+    """Doors whose interact script jumps to the shared Card Key unlock routine.
+
+    The door flag travels in ``VAR_0x8004``; the on-load script walls the door
+    tiles (see ``analyze_overlays``) until that flag is set. Games without such
+    scripts (Emerald) yield nothing.
+    """
+    program = _program(game)
+    if program is None:
+        return {}
+    flags: dict[str, str] = {}
+    for label, block in program.blocks.items():
+        if any(command == "goto" and arguments[:1] == (_CARD_DOOR_SCRIPT,) for command, arguments in block):
+            flag = next((arguments[1] for command, arguments in block
+                         if command == "setvar" and len(arguments) > 1 and arguments[0] == "VAR_0x8004"), "")
+            if flag.startswith("FLAG_"):
+                flags[label] = flag
+    if not flags:
+        return {}
+    catalog = load_map_catalog(game)
+    result: dict[MapKey, tuple[CardDoor, ...]] = {}
+    for key, raw in catalog.maps.items():
+        grouped: dict[str, list[XY]] = {}
+        for target in catalog.targets(str(raw["name"])):
+            script = str(target["script"])
+            if script in flags and target["action"] == "interact":
+                grouped.setdefault(script, []).append((int(target["x"]), int(target["y"])))
+        if grouped:
+            result[key] = tuple(CardDoor(key, str(raw["name"]), script, flags[script], tuple(sorted(set(tiles))))
+                                for script, tiles in sorted(grouped.items()))
+    return result
+
+
+def has_card_key(world: GateWorld | None) -> bool:
+    """Whether the bag holds the item every card-key door asks for."""
+    return world is not None and bool(world.item_count(CARD_KEY_ITEM))
+
+
+def closed_card_doors(game: str, key: MapKey, world: GateWorld | None) -> tuple[CardDoor, ...]:
+    """Card-key doors of a map whose open flag is not set (unobservable counts as closed)."""
+    if world is None:
+        return ()
+    return tuple(door for door in card_doors_by_map(game).get(key, ()) if world.flag(door.flag) is not True)
+
+
+def unlockable_card_doors(game: str, key: MapKey, world: GateWorld | None) -> tuple[CardDoor, ...]:
+    """Closed doors the player could open right now: the key is in the bag."""
+    return closed_card_doors(game, key, world) if has_card_key(world) else ()
+
+
 def analyze_floor_switches(game: str, root: Path | None = None) -> dict[str, list[list[int]]]:
     """Map name -> step triggers whose scripts redraw the room (Mauville's barriers)."""
     root = root or source_root(game)
@@ -1082,3 +1222,38 @@ def _main(argv: Iterable[str] | None = None) -> None:
 
 if __name__ == "__main__":
     _main()
+
+
+@lru_cache(maxsize=2)
+def _program_for(game: str) -> _Program:
+    return _parse_program(source_root(game))
+
+
+@lru_cache(maxsize=1024)
+def script_trainers(game: str, label: str, limit: int = 48) -> frozenset[str]:
+    """Every TRAINER_* a script can start a fight with (all branches, e.g. the three rival starters).
+
+    Labels are followed breadth first (goto/call/branch targets and fall-through)
+    up to ``limit`` blocks; a fight started by a script is attributed to the
+    trainer the game loads into gTrainerBattleOpponent_A, so the objective's
+    trainer is whatever its own script battles.
+    """
+    program = _program_for(game)
+    pending: list[str] = [label]
+    seen: set[str] = set()
+    found: set[str] = set()
+    while pending and len(seen) < limit:
+        current = pending.pop(0)
+        if current in seen or current not in program.blocks:
+            continue
+        seen.add(current)
+        for command, arguments in program.blocks[current]:
+            name = command.lower()
+            if name.startswith("trainerbattle") and arguments:
+                trainer = arguments[1] if name == "trainerbattle" and len(arguments) > 1 else arguments[0]
+                if trainer.startswith("TRAINER_"):
+                    found.add(trainer)
+            pending.extend(argument for argument in arguments if argument in program.blocks)
+        if current in program.fallthrough and not any(c.lower() in ("goto", "end", "return") for c, _ in program.blocks[current]):
+            pending.append(program.fallthrough[current])
+    return frozenset(found)

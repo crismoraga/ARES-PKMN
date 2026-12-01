@@ -49,15 +49,18 @@ from core.navigation.obstacles import (
 from core.navigation.puzzle_execution import FeedbackPuzzleExecutor
 from core.navigation.pushback import LearnedBarrier, PushbackLearner
 from core.navigation.script_gates import (
-    RamGateWorld, completion_requirements, gate_at, gate_state, gates_by_map, load_floor_switches, unlocking_flags,
-    unmet_requirements,
+    RamGateWorld, card_doors_by_map, completion_requirements, gate_at, gate_state, gates_by_map, has_card_key,
+    load_floor_switches, script_trainers, unlocking_flags, unmet_requirements,
 )
+from core.navigation.source_data import load_map_catalog
 from core.navigation.trainer_sight import undefeated_sights
 from core.navigation.warp_topology import HierarchicalWarpGraph, WarpTransition
 from core.observations import OpponentKnowledge, encode_battle, encode_world_state, player_party_in_battle_order
 from core.planner.gflownet_team import TeamCandidate, TeamSynthesisGFlowNet
+from core.pc_swap import PCSwapController, PCSwapRequest
 from core.planner.htn_planner import HTNCampaignPlanner
-from core.planner.readiness import ENGAGE_HP_FRACTION, ENGAGE_PP_FRACTION, best_attack_pp
+from core.planner.readiness import ENGAGE_HP_FRACTION, ENGAGE_PP_FRACTION, attribute_defeat, best_attack_pp
+from core.planner.team_training import desired_lead, switch_in_target
 from core.progress_watchdog import (
     CampaignStalled, ProgressContext, ProgressObservation, ProgressWatchdog, RecoveryRequest,
 )
@@ -84,6 +87,32 @@ _SELF_KO_EFFECT = 7
 _DURABLE_CHECKPOINTS = frozenset({"milestone", "worker_start", "complete"})
 _ROUTE_COMMITMENT_FRAMES = 1800
 _TABU_FRAMES = 2400
+# Map-to-map ping-pong: this many consecutive transitions between the same two maps
+# inside the window are a loop, never progress (a healing or door trip is one round trip).
+_PING_PONG_CHANGES = 6
+_PING_PONG_FRAMES = 1800
+# gBattleTypeFlags bits of scripted wild encounters (pokefirered/pokeemerald constants/battle.h):
+# KYOGRE_GROUDON, LEGENDARY, REGI, GHOST (FR; EM two-opponents is trainer-only), WILD_SCRIPTED and
+# LEGENDARY_FRLG (FR; EM frontier bits never occur in wild battles).
+SCRIPTED_WILD_BATTLE_FLAGS = (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 18)
+
+
+def scripted_wild_battle(bridge: Any) -> bool:
+    """True when the current non-trainer battle is a story encounter (no optional escape)."""
+    try:
+        flags = int(bridge.read_u32(bridge.memory_map.battle_flags))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return not flags & 8 and bool(flags & SCRIPTED_WILD_BATTLE_FLAGS)
+
+
+def reentry_edge_used(edge: Any, position: tuple[int, int]) -> bool:
+    """A same-map section exit has been taken: the avatar stands on its arrival tile.
+
+    A statue press has no such sign: its arrival tile is the one the avatar presses from.
+    """
+    return bool(edge.source == edge.destination and not edge.toggle_flag and
+                tuple(position) == tuple(edge.destination_xy))
 
 
 @dataclass
@@ -276,6 +305,9 @@ class AresAutonomousOrchestrator:
         self.retain_checkpoints = retain_checkpoints
         self.scene = "bootstrap" if self.native else "overworld"
         self.last_decision: dict[str, object] | None = None
+        self._training_switch_done = False
+        self._lineup_retry_after = 0
+        self._lineup_failures = 0
         self.recent_decisions: deque[dict[str, object]] = deque(maxlen=24)
         self.last_fault: dict[str, object] = {}
         self.last_recovery: dict[str, object] = {}
@@ -293,6 +325,7 @@ class AresAutonomousOrchestrator:
         self._puzzle = FeedbackPuzzleExecutor(bridge, self.planner) if self.native else None
         self._puzzle_engaged: tuple[tuple[int, int], str] | None = None
         self._recent_tiles: deque[tuple[int, int, int, int]] = deque(maxlen=16)
+        self._map_changes: deque[tuple[int, tuple[int, int], tuple[int, int]]] = deque(maxlen=_PING_PONG_CHANGES)
         self._throttle: dict[tuple[str, str], tuple[int, int]] = {}
         self._pending_map: tuple[tuple[int, int], int] | None = None
         self._party_snapshot: dict[int, tuple[int, int, tuple[int, ...]]] = {}
@@ -304,6 +337,10 @@ class AresAutonomousOrchestrator:
         self._world = ""
         self._gate_relaxed: str = ""
         self._pending_unlock: dict[str, Any] | None = None
+        # A closed card-key door found on a what-if route (``_door_what_if``); on
+        # the avatar's own map it replaces the directive until the door opens.
+        self._door_unlock: dict[str, Any] | None = None
+        self._door_override: tuple[tuple[int, int], dict[str, Any], int] | None = None
         self._provider_cache: dict[str, list[dict[str, Any]]] = {}
         self._no_route_memo: dict[tuple[object, ...], tuple[int, dict[str, Any] | None]] = {}
         # Talking to an objective's NPC that does not complete it: count, then
@@ -323,6 +360,12 @@ class AresAutonomousOrchestrator:
             self.mart = MartController(bridge, self.game, {name: symbol.address for name, symbol in self._symbols.items()},
                                        self._item_price, self.topology.catalog.constants)
         self._shopping = False
+        # PC swap: withdraw a stored HM-capable species through the real PC screens.
+        self.pc_swap: PCSwapController | None = None
+        if self.native and self.game == "firered":
+            self.pc_swap = PCSwapController(bridge, self.game)
+        self._pc_swap_failures = 0
+        self._pc_swap_spent: tuple[int, int] | None = None  # (target pid, frame) of the last finished request
         # Learned Pokemon knowledge: the type chart (shared by both games) and
         # what each objective's trainer brought, for counter-preparation.
         self.shared = SharedKnowledge(self.checkpoint_dir.parent / "shared_knowledge.json"
@@ -332,6 +375,7 @@ class AresAutonomousOrchestrator:
         self._battle_roster: dict[int, int] = {}
         self._battle_move_types: dict[int, set[int]] = {}
         self._last_trainer_roster: tuple[dict[int, int], dict[int, set[int]]] = ({}, {})
+        self._objective_trainer_ids: dict[str, frozenset[int]] = {}
         self._own_personalities: frozenset[int] = frozenset()
         self._own_hp_seen: dict[int, int] = {}
         self._enemy_hit_key: tuple[int, int, int] | None = None
@@ -412,7 +456,14 @@ class AresAutonomousOrchestrator:
         if isinstance(opponents, dict) and data.get("opponents_version") == _OPPONENTS_VERSION:
             # Older rosters mixed in wild whiteouts and trainers met on the way.
             self.opponents.merge_state(opponents)
+        self._sync_boss_levels()
         self._world = ""  # recompute the active barrier set on the next plan
+
+    def _sync_boss_levels(self) -> None:
+        """Roster ceilings cap defeat-driven level targets (see readiness.assess)."""
+        for objective, roster in self.opponents.rosters.items():
+            if roster:
+                self.planner.boss_levels[objective] = max(int(level) for level in roster.values())
 
     def _load_lessons(self) -> None:
         if self.lessons_path is None or not self.lessons_path.is_file():
@@ -471,6 +522,64 @@ class AresAutonomousOrchestrator:
             self.mart.reset()
             self._directive_signature = ()
         return False
+
+    def _pc_swap_cycle(self) -> bool:
+        """Own the keys through the PC screens; a PC_SWAP directive starts a request.
+
+        The orchestrator walks to the tile beside the PC and faces it; the controller takes
+        over once the PC script runs and ends with the party observed in RAM.
+        """
+        ctl = self.pc_swap
+        if ctl is None:
+            return False
+        directive = self._last_directive
+        plan = directive.get("pc_swap") if directive.get("mode") == "PC_SWAP" else None
+        if ctl.request is not None and not ctl.started and (
+                not isinstance(plan, dict) or int(plan["target_pid"]) != ctl.request.target_pid or
+                plan.get("deposit_pid") != ctl.request.deposit_pid):
+            ctl.cancel()  # the plan moved on (healing, another deposit) before the PC was reached
+        if ctl.request is None:
+            if not isinstance(plan, dict):
+                return False
+            spent = self._pc_swap_spent
+            if spent is not None and spent[0] == int(plan["target_pid"]) and self.bridge.frame_count - spent[1] < 1200:
+                return False  # the directive is still the one from before the finished swap
+            dest = directive["dest"]
+            ctl.begin(PCSwapRequest(int(plan["target_species"]), int(plan["target_pid"]), plan.get("deposit_pid"),
+                                    stand=(int(dest[0]), int(dest[1]), int(dest[2][0]), int(dest[2][1])),
+                                    face=int(directive["face_direction"])))
+            self._record("pc_swap_planned", target=plan["target_species"], box=plan["box"], slot=plan["slot"],
+                         deposit_pid=plan.get("deposit_pid"), map=[int(dest[0]), int(dest[1])])
+        if not ctl.started:
+            coords = self.bridge.get_player_coords_and_map()
+            assert ctl.request is not None and ctl.request.stand is not None
+            if (coords["map_group"], coords["map_num"], coords["x"], coords["y"]) != ctl.request.stand:
+                return False  # still walking to the PC
+        keys = ctl.keys()
+        result = ctl.result
+        if result is not None:
+            if not result.success:
+                self._pc_swap_failures += 1
+                self.planner.pc_swap_cooldown_until = self.bridge.frame_count + (
+                    50_000 if self._pc_swap_failures < 2 else 10 ** 9)
+            try:
+                party = [int(mon["species"]) for mon in self.bridge.get_decrypted_player_party()]
+            except ValueError:  # a party record mid-update: the result is what matters
+                party = []
+            self._record("pc_swap_result", success=result.success, reason=result.reason, frames=result.frames,
+                         party=party)
+            assert ctl.request is not None
+            self._pc_swap_spent = (int(ctl.request.target_pid or -1), self.bridge.frame_count)
+            ctl.cancel()
+            self._directive_signature = ()
+            self.movement.clear()
+            self.bridge.set_hardware_keys(0)
+            return True
+        if keys is None:
+            return False
+        self.movement.clear()
+        self.bridge.set_hardware_keys(keys)
+        return True
 
     def _next_floor_switch(self, current_map: tuple[int, int], coords: Mapping[str, int],
                            astar: GbaConstrainedAStar) -> tuple[list[tuple[int, int]], tuple[int, int]] | None:
@@ -958,6 +1067,36 @@ class AresAutonomousOrchestrator:
         self.observed_species.add(int(enemy.species))
         self._refresh_roster(party)
         belief = self._ensure_belief(enemy)
+        # ARES_BATTLE_BRAIN=learned (default, ares_u/brain/report.md) | heuristic. The brain defers
+        # (None) for wild doubles, double-battle replacements, wanted captures, story escapes, run/item
+        # (trainer doubles: per-slot move + target); any error falls back below.
+        try:
+            from ares_u.brain.gen3_adapter import brain_mode, learned_battle_decision  # lazy: optional brain
+            learned = learned_battle_decision(self, party, features, me, enemy) if brain_mode() == "learned" else None
+        except Exception as exc:  # noqa: BLE001 - the analytic heuristic below is the safety net
+            learned, self.last_battle_choice = None, None
+            self._record("battle_brain_fallback", error=f"{type(exc).__name__}: {exc}"[:300])
+        if learned is not None:
+            # The brain does not see the bag: when it rates its best option a likely loss at <=50% HP,
+            # the heuristic's Potion test (heal only if it outpaces the foe's damage) may override it.
+            if (learned.estimated_risk >= 0.5 and int(me.hp) > 0 and int(me.hp) * 2 <= int(me.maxHP) and
+                    self.bridge.is_in_battle()[1]):
+                try:
+                    proof, retaliation = self._incoming_assessment(me, enemy)
+                    heal = self._healing_item_option(
+                        me, self._estimated_enemy_hp(enemy)[0], retaliation, self._outgoing_damage_estimates(me, enemy),
+                        self._effective_speed(int(me.speed), me) > self._effective_speed(belief.expected_stat("speed"), enemy),
+                        bool(features.forced_switch), proof)
+                except Exception:  # noqa: BLE001 - keep the brain's decision
+                    heal = None
+                if heal is not None:
+                    if isinstance(self.last_battle_choice, dict):
+                        self.last_battle_choice = {**self.last_battle_choice, "kind": "item", "choice": "curar",
+                                                   "reason": f"{heal[2].reason}; cerebro: duelo "
+                                                             f"{1 - learned.estimated_risk:.0%}"[:240]}
+                    return self._audit_decision(heal[2], me, enemy, len(features.switch_party_indices) + 4)
+            return self._audit_decision(learned, me, enemy, len(features.switch_party_indices) + 4)
+        self.last_battle_choice = None
         if int(me.hp) > 0:
             proof, retaliation = self._incoming_assessment(me, enemy)
         else:
@@ -1115,7 +1254,11 @@ class AresAutonomousOrchestrator:
         """
         if (not self.native or trainer or forced_switch or int(own.hp) <= 0 or
                 self._battle_escape_attempts >= 2 or self._last_directive.get("mode") not in
-                ("EXECUTE_MILESTONE", "TEACH_FIELD_MOVE", "HEAL_POKECENTER")):
+                ("EXECUTE_MILESTONE", "TEACH_FIELD_MOVE", "HEAL_POKECENTER", "PC_SWAP")):
+            return None
+        if scripted_wild_battle(self.bridge):
+            # Story encounters (FR ghost Marowak, legendaries, Regis) re-trigger or
+            # block the path after an escape: fleeing them is never progress.
             return None
         if (int(enemy.species) in self.desired_species and int(enemy.species) not in self.owned_species and
                 any(count > 0 for item, count in self.bridge.get_inventory().items() if item in BALL_ITEMS.values())):
@@ -1293,6 +1436,9 @@ class AresAutonomousOrchestrator:
                 pre_battle = self._last_directive.get("pre_battle")
                 if pre_battle:
                     self.planner.preparation.record_restore(str(pre_battle))
+                    # Timeline-independent: a rewind must not reset the restore loop breaker.
+                    self._lessons_dirty = True
+                    self._save_lessons(force=True)
                 self._record("party_healed", members=len(party), pre_battle=pre_battle or None)
             self._party_was_hurt = not healthy
 
@@ -1478,6 +1624,36 @@ class AresAutonomousOrchestrator:
         elif self.native:
             self._start_detour("oscillation without a committed exit")
 
+    def _note_map_change(self, source: tuple[int, int], destination: tuple[int, int]) -> None:
+        """Detect a ping-pong across a map connection.
+
+        ``_note_arrival`` only sees steps inside one map ("arrived"); a step that
+        crosses a connection ends as "map_changed" and was never counted, and
+        training directives were exempt, so two maps proposing each other as the
+        next stop looped forever.
+        """
+        frame = self.bridge.frame_count
+        self._map_changes.append((frame, source, destination))
+        rows = list(self._map_changes)
+        if len(rows) < _PING_PONG_CHANGES or frame - rows[0][0] > _PING_PONG_FRAMES:
+            return
+        if any(rows[index][1] != rows[index - 1][2] for index in range(1, len(rows))):
+            return
+        maps = {rows[0][1], rows[0][2]}
+        if len(maps) != 2 or any({row[1], row[2]} != maps for row in rows):
+            return
+        self._map_changes.clear()
+        training = self._last_directive.get("mode") == "OPTIMAL_TRAINING_CURRICULUM"
+        banned = self.planner.ban_training_maps(sorted(maps), frame) if training else []
+        self._record_throttled("oscillation_detected", f"ping_pong:{sorted(maps)}", 1200, scope="map_ping_pong",
+                               maps=[list(key) for key in sorted(maps)], banned_training=[list(key) for key in banned],
+                               directive=self._compact_directive(self._last_directive))
+        commitment = self._route_commitment
+        if commitment is not None:
+            self._route_commitment = None
+            self._tabu(commitment.edge, "map ping-pong while following a committed exit", goal=commitment.destination_map)
+        self._directive_signature = ()
+
     def _directive_goal(self) -> tuple[int, int] | None:
         commitment = self._route_commitment
         if commitment is not None:
@@ -1580,23 +1756,31 @@ class AresAutonomousOrchestrator:
             self._pending_unlock = memo[1]
             self._route_commitment = None
             return None
-        route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles)
-        if route is None and any(not barrier.explained for barrier in self.pushback.barriers.values()):
+        self._door_unlock = None
+        route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles, doors=True)
+        if route is None and self._door_unlock is None and any(
+                not barrier.explained for barrier in self.pushback.barriers.values()):
             # An unexplained refusal may itself be the mistake that walls the
             # agent in: forget those before concluding that no way exists.
             forgotten = self.pushback.forget_unexplained()
             self.topology.set_learned_gate_edges(self.pushback.active_edges(self._world, frame))
             self._lessons_dirty = True
             self._record("barrier_forgotten", count=forgotten, reason="no route while unexplained refusals were active")
-            route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles)
-        if route is None and self._tabu_transitions:
+            route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles,
+                                     doors=True)
+        if route is None and self._door_unlock is None and self._tabu_transitions:
             # A temporary exit ban must never be the reason no route exists.
             for edge_id in list(self._tabu_transitions):
                 self.topology.unblock_transition(edge_id)
             self._tabu_transitions.clear()
             self._record_throttled("transition_tabu_lifted", leg, 1800, reason="no route while exits were banned")
-            route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles)
-        if route is None and self.native and self.topology.static_gates:
+            route = self._plan_route(current_map, destination_map, coords, completed, hm_usable, goal_tiles,
+                                     doors=True)
+        if route is None and self._door_unlock is not None:
+            # The only way on is through a closed card-key door of this very map
+            # (the Card Key is in the bag): open it first.
+            self._pending_unlock = self._door_unlock
+        elif route is None and self.native and self.topology.static_gates:
             # Every way is closed. A guard that wants an item or a flag, or a
             # queue of story actors that some event dismisses, is a sub-goal:
             # find the event and do it first. Only gates (never standing NPCs)
@@ -1640,14 +1824,79 @@ class AresAutonomousOrchestrator:
                                    exit=list(best.source_xy), via=list(best.destination), exit_kind=best.kind)
         return best
 
+    def _card_key_in_bag(self) -> bool:
+        if not self.native or self.topology.catalog is None or not card_doors_by_map(self.game):
+            return False
+        try:
+            return has_card_key(FlagSnapshot(self.bridge))
+        except (ValueError, RuntimeError):
+            return False
+
+    def _card_door_open(self, directive: Mapping[str, Any]) -> bool:
+        """Whether the door an override targets has been opened (its flag is set)."""
+        try:
+            return FlagSnapshot(self.bridge).flag(str(directive.get("flag", ""))) is True
+        except (ValueError, RuntimeError):
+            return False
+
+    def _door_what_if(self, current_map: tuple[int, int], destination_map: tuple[int, int],
+                      coords: Mapping[str, int], completed: frozenset[str], hm_usable: frozenset[str],
+                      goal_tiles: frozenset[tuple[int, int]]) -> tuple[list[WarpTransition], dict[str, Any]] | None:
+        """Route to the goal tiles with closed card-key doors passable, plus the unlock of the first one it crosses.
+
+        Closed doors are walls for walking, so a goal in another section of a
+        map (Giovanni's corridor in Silph Co. 11F, entered only from the 7F
+        warp pad) has no ordinary route. With the Card Key in the bag the
+        search may cross a door at a cost; the directive interacts with that
+        door from an adjacent tile. The route can be empty (the door is on the
+        way to the goal tiles of the avatar's own section).
+        """
+        if not goal_tiles or not self._card_key_in_bag():
+            return None
+        position = (coords["x"], coords["y"])
+        self.topology.set_unlockable_doors(True)
+        try:
+            route = self.topology.find_route_to_tile(current_map, destination_map, goal_tiles, completed, position,
+                                                     self.bridge, hm_usable)
+            crossing = (None if route is None else
+                        self.topology.first_closed_door(current_map, destination_map, route, position, goal_tiles,
+                                                        completed, self.bridge, hm_usable))
+        finally:
+            self.topology.set_unlockable_doors(False)
+        if route is None or crossing is None:
+            return None
+        door, tile = crossing
+        return route, {"mode": "UNLOCK_GATE", "dest": (*door.key, tile), "action": "interact", "script": door.script,
+                       "npc_local_id": 0, "map_name": door.map_name,
+                       "milestone": self._last_directive.get("milestone", ""),
+                       "reason": f"{door.map_name} card-key door {door.flag} stands on the route",
+                       "requirement": door.flag, "flag": door.flag}
+
     def _plan_route(self, current_map: tuple[int, int], destination_map: tuple[int, int],
                     coords: Mapping[str, int], completed: frozenset[str], hm_usable: frozenset[str],
-                    goal_tiles: frozenset[tuple[int, int]]) -> list[WarpTransition] | None:
-        """Full route (first exit first); tile-aware when the goal tiles are known."""
+                    goal_tiles: frozenset[tuple[int, int]], doors: bool = False) -> list[WarpTransition] | None:
+        """Full route (first exit first); tile-aware when the goal tiles are known.
+
+        With ``doors`` a failed tile-aware search is not papered over by the
+        map-level route (it lands in a disconnected section of the goal map):
+        the card-key door search runs first. A door on the avatar's own map
+        leaves no route and sets ``_door_unlock``; a door further on returns the
+        route to it (and sets ``_door_unlock`` for when the avatar gets there).
+        """
         route: list[WarpTransition] | None = None
         if goal_tiles and self.native and self.topology.catalog is not None:
             route = self.topology.find_route_to_tile(current_map, destination_map, goal_tiles, completed,
                                                      (coords["x"], coords["y"]), self.bridge, hm_usable)
+            if route is None and doors:
+                what_if = self._door_what_if(current_map, destination_map, coords, completed, hm_usable, goal_tiles)
+                if what_if is not None:
+                    door_route, self._door_unlock = what_if
+                    if (int(self._door_unlock["dest"][0]), int(self._door_unlock["dest"][1])) == current_map:
+                        return None
+                    return door_route or None
+                self._record_throttled("route_fallback", f"{current_map}->{destination_map}", 1800,
+                                       source=list(current_map), destination=list(destination_map),
+                                       reason="no tile-aware route; falling back to the map-level route")
         if not route:
             route = self.topology.find_route(current_map, destination_map, completed, (coords["x"], coords["y"]),
                                              self.bridge, hm_usable=hm_usable) or route
@@ -1819,6 +2068,24 @@ class AresAutonomousOrchestrator:
                                    actor_graphics=None if actor is None else int(actor.graphicsId))
         return keys
 
+    def _book_milestones(self, completed: frozenset[str], directive: Mapping[str, Any]) -> None:
+        """Credit newly observed milestones and note the directive's objective change."""
+        newly_completed = completed - set(self.metrics.completed_milestones)
+        if newly_completed:
+            # Story progress: earlier identical-stall history no longer applies.
+            self._stall_memory.clear()
+            self._rewind_memory.clear()
+        for task in self.planner.campaign_dag:
+            if task.milestone_id in newly_completed:
+                self.metrics.completed_milestones.append(task.milestone_id)
+                self._record("milestone_observed", milestone=task.milestone_id)
+        if newly_completed and self.checkpoint_dir is not None:
+            self.save_checkpoint("milestone")
+        milestone = str(directive.get("milestone", ""))
+        if milestone != self._last_milestone:
+            self._last_milestone = milestone
+            self._last_progress_frame = self.bridge.frame_count
+
     def _execute_overworld_cycle(self) -> None:
         if self.native:
             # Every overworld frame, including script frames: a guard walking the
@@ -1826,6 +2093,8 @@ class AresAutonomousOrchestrator:
             self._observe_pushback(self.bridge.get_player_coords_and_map())
             self._observe_objective_talk()
             if self._mart_cycle():
+                return
+            if self._pc_swap_cycle():
                 return
         # An interrupted battle/field operation may leave a native menu open.
         # Never feed path directions into its cursors or mistake those frames
@@ -1908,6 +2177,8 @@ class AresAutonomousOrchestrator:
                 self._options_reported = ""
                 self._record("options_setup", target={"text_speed": "fast", "battle_scene": "off", "battle_style": "set"})
                 return
+            if self._lineup_request():
+                return
         if self.native and self.topology.catalog is not None:
             settled = self.bridge.get_player_coords_and_map()
             raw_map = self.topology.catalog.maps.get((settled["map_group"], settled["map_num"]))
@@ -1947,6 +2218,13 @@ class AresAutonomousOrchestrator:
             prerequisite = self._objective_requirement_directive(directive, completed)
             if prerequisite is not None:
                 directive = dict(prerequisite)
+        if self._door_override is not None:
+            door_map, door_directive, door_until = self._door_override
+            if ((current_coords["map_group"], current_coords["map_num"]) == door_map and
+                    self.bridge.frame_count < door_until and not self._card_door_open(door_directive)):
+                directive = dict(door_directive)
+            else:
+                self._door_override = None
         self._last_directive = directive
         if self.mart is not None:
             if directive.get("mode") == "SHOP" and self.mart.need is None:
@@ -1957,6 +2235,10 @@ class AresAutonomousOrchestrator:
             elif directive.get("mode") != "SHOP" and self.mart.need is not None and not self._shopping:
                 self.mart.reset()
             self.planner.wants_balls = len([mon for mon in party if not mon.get("is_egg", False)]) < 6
+        # Before any early return below: a blocked TEACH_FIELD_MOVE directive is the
+        # normal state right after a boss (Sabrina -> Surf for the Mansion), and
+        # skipping this left the finished boss uncredited for the whole stall.
+        self._book_milestones(completed, directive)
         if self.field is not None:
             self.field.menu_choice = int(directive.get("menu_choice", 0))
             if directive.get("mode") == "TEACH_FIELD_MOVE":
@@ -1978,21 +2260,6 @@ class AresAutonomousOrchestrator:
                 directive["dest"] = (int(entry["map_group"]), int(entry["map_num"]), tuple(entry["coords"]))
                 directive["training_route"] = ranked.route.name
                 directive["training_score"] = ranked.risk_adjusted_score
-        newly_completed = completed - set(self.metrics.completed_milestones)
-        if newly_completed:
-            # Story progress: earlier identical-stall history no longer applies.
-            self._stall_memory.clear()
-            self._rewind_memory.clear()
-        for task in self.planner.campaign_dag:
-            if task.milestone_id in newly_completed:
-                self.metrics.completed_milestones.append(task.milestone_id)
-                self._record("milestone_observed", milestone=task.milestone_id)
-        if newly_completed and self.checkpoint_dir is not None:
-            self.save_checkpoint("milestone")
-        milestone = str(directive.get("milestone", ""))
-        if milestone != self._last_milestone:
-            self._last_milestone = milestone
-            self._last_progress_frame = self.bridge.frame_count
         if directive.get("mode") == "POSTGAME_COMPLETE":
             return
         coords = self.bridge.get_player_coords_and_map()
@@ -2047,7 +2314,9 @@ class AresAutonomousOrchestrator:
         goal_tiles = self._goal_tiles(directive, target)
         transition: WarpTransition | None = None
         if current_map != destination_map:
-            self._reentry = None
+            # A gate unlock redirected to a provider on this very map (Route 12
+            # Snorlax) re-plans from here every frame: keep its section re-entry
+            # (cleared below once a cross-map transition is chosen).
             self._pending_unlock = None
             transition = self._choose_transition(current_map, destination_map, coords, completed, hm_usable,
                                                  allow_surf, goal_tiles)
@@ -2080,11 +2349,18 @@ class AresAutonomousOrchestrator:
                 return
             else:
                 target = transition.source_xy
+        if transition is not None:
+            self._reentry = None
         elif self._reentry is not None:
             reentry_map, reentry_edge, until = self._reentry
-            if reentry_map == current_map and self.bridge.frame_count < until:
+            if (reentry_map == current_map and self.bridge.frame_count < until and
+                    not reentry_edge_used(reentry_edge, position) and
+                    (not reentry_edge.toggle_flag or
+                     self.topology.edge_reachable(reentry_edge, self.bridge, allow_surf, hm_usable))):
                 transition, target = reentry_edge, reentry_edge.source_xy
             else:
+                # A same-map teleport (Petalburg Gym doors) keeps the map key: once we stand on
+                # its arrival tile the next section's exit is re-planned from here.
                 self._reentry = None
         if self.native and transition is not None and transition.panel_xy is not None:
             transition = self._elevator_step(transition)
@@ -2167,7 +2443,10 @@ class AresAutonomousOrchestrator:
                     target = moved.xy
             candidates: list[tuple[list[tuple[int, int]], tuple[int, int], int]] = []
             behaviors = self.bridge.extract_behavior_map()
-            for dx, dy, direction in ((0, 1, 2), (0, -1, 1), (1, 0, 3), (-1, 0, 4)):
+            sides: tuple[tuple[int, int, int], ...] = ((0, 1, 2), (0, -1, 1), (1, 0, 3), (-1, 0, 4))
+            if transition is not None and transition.toggle_flag and transition.direction == "up":
+                sides = sides[:1]  # a statue answers only a player standing south of it, facing north
+            for dx, dy, direction in sides:
                 adjacent = (target[0] + dx, target[1] + dy)
                 if (0 <= adjacent[1] < behaviors.shape[0] and 0 <= adjacent[0] < behaviors.shape[1] and
                         int(behaviors[adjacent[1], adjacent[0]]) == 0x80):
@@ -2244,10 +2523,25 @@ class AresAutonomousOrchestrator:
             route = None
             reentry_memo = self._no_route_memo.get(reentry_key)
             if reentry_memo is None or reentry_memo[0] <= self.bridge.frame_count:
-                route = self.topology.find_route_to_tile(current_map, current_map, self._goal_tiles(directive, target),
+                reentry_goals = self._goal_tiles(directive, target)
+                route = self.topology.find_route_to_tile(current_map, current_map, reentry_goals,
                                                          completed, position, self.bridge, hm_usable)
                 if not route:
-                    self._no_route_memo[reentry_key] = (self.bridge.frame_count + 600, None)
+                    # The target's section may be walled by closed card-key
+                    # doors (Silph Co.): with the key, open the first one on
+                    # the way, here or after leaving through the exit toward it.
+                    what_if = self._door_what_if(current_map, current_map, coords, completed, hm_usable,
+                                                 reentry_goals)
+                    if what_if is not None:
+                        route, door_unlock = what_if
+                        self._record_throttled("card_door_unlock", f"{current_map}:{door_unlock['flag']}", 1800,
+                                               door=door_unlock["flag"], map=door_unlock["map_name"],
+                                               tile=list(door_unlock["dest"][2]), target=list(target), maps=len(route))
+                        if (int(door_unlock["dest"][0]), int(door_unlock["dest"][1])) == current_map or not route:
+                            self._door_override = (current_map, door_unlock, self.bridge.frame_count + 1800)
+                            return
+                    else:
+                        self._no_route_memo[reentry_key] = (self.bridge.frame_count + 600, None)
             if route:
                 self._reentry = (current_map, route[0], self.bridge.frame_count + 3600)
                 self._record_throttled("section_reentry", f"{current_map}:{target}", 1800, target=list(target),
@@ -2295,8 +2589,63 @@ class AresAutonomousOrchestrator:
             self._battle_decision = fallback
             self.menu.request_command("move", index=fallback.index)
 
+    def _lineup_request(self) -> bool:
+        """Put the trainee (training) or the strongest member (otherwise) in front via the party menu."""
+        if (not self.native or self.field is None or self.field.busy or
+                self.bridge.frame_count < self._lineup_retry_after or self.bridge.is_in_battle()[0]):
+            return False
+        self._lineup_retry_after = self.bridge.frame_count + 600
+        if self.field.last_result == "swap_timeout":
+            # The menu route failed (unexpected screen): back off instead of fighting the UI.
+            self._lineup_failures += 1
+            self.field.last_result = "idle"
+            self._lineup_retry_after = self.bridge.frame_count + 20_000 * self._lineup_failures
+            self._record("party_lineup_failed", failures=self._lineup_failures)
+            return False
+        try:
+            party = self.bridge.get_decrypted_player_party()
+        except (ValueError, RuntimeError):
+            return False
+        training = self._last_directive.get("mode") == "OPTIMAL_TRAINING_CURRICULUM"
+        lead = desired_lead(party, training)
+        if lead is None:
+            return False
+        self.field.request_party_swap(lead, 0)
+        self._record("party_lineup", lead=lead, training=training,
+                     species=species_name(self.catalog, int(party[lead]["species"])), level=int(party[lead]["level"]))
+        return True
+
+    def _training_switch(self, me: BattlePokemonStruct, enemy: BattlePokemonStruct) -> BattleDecision | None:
+        """Turn 0 of a training wild fight led by a trainee: switch to the carrier (both earn XP)."""
+        if (not self.native or self._training_switch_done or self._battle_turns > 0 or int(me.hp) <= 0 or
+                self._last_directive.get("mode") != "OPTIMAL_TRAINING_CURRICULUM"):
+            return None
+        self._training_switch_done = True
+        _, trainer = self.bridge.is_in_battle()
+        try:
+            flags = int(self.bridge.read_u32(self.bridge.memory_map.battle_flags))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if trainer or flags & 1 or scripted_wild_battle(self.bridge):
+            return None  # doubles and story encounters keep the ordinary plan
+        party = player_party_in_battle_order(self.bridge)
+        active = next((index for index, mon in enumerate(party) if int(mon["pid"]) == int(me.personality)), -1)
+        target = switch_in_target(party, active)
+        if target is None:
+            return None
+        reason = (f"Entrenamiento por relevo: {species_name(self.catalog, int(party[active]['species']))} "
+                  f"Nv{int(party[active]['level'])} participa y cede el turno a "
+                  f"{species_name(self.catalog, int(party[target]['species']))} Nv{int(party[target]['level'])}")
+        self.last_battle_choice = cast(Any, {"kind": "switch", "index": target, "reason": reason})
+        proof = DamageResult(False, 0, 0, 0, "unsupported", "switch-in training: the trainee leaves before acting")
+        return self._audit_decision(BattleDecision("switch", target, 0, 0.0, proof, reason,
+                                                   risk_model="switch_in_training"), me, enemy)
+
     def _decide_battle(self, me: BattlePokemonStruct, enemy: BattlePokemonStruct) -> BattleDecision:
         try:
+            switch = self._training_switch(me, enemy)
+            if switch is not None:
+                return switch
             return self.choose_battle_decision()
         except (ValueError, ArithmeticError, RuntimeError, KeyError, IndexError) as error:
             if not self.fault_tolerant or str(error) == "Party contains an invalid checksum":
@@ -2415,6 +2764,11 @@ class AresAutonomousOrchestrator:
             self.metrics.battles += 1
             self.cache = self.battle_policy.initial_state(1)
             self._battle_decision = None
+            # The live panel must not show the previous battle's brain reason
+            # (RUN/escape paths never reach the brain, so nothing overwrites it).
+            self.last_battle_choice = None
+            self.last_decision = None
+            self._training_switch_done = False
             self._last_enemy_move = 0
             self._battle_turns = 0
             self._battle_escape_attempts = 0
@@ -2465,6 +2819,9 @@ class AresAutonomousOrchestrator:
             return snapshot
         coords = self.bridge.get_player_coords_and_map()
         snapshot["map"] = [coords["map_group"], coords["map_num"]]
+        symbol = self._symbols.get("gTrainerBattleOpponent_A")
+        if trainer and symbol is not None:
+            snapshot["trainer_id"] = self.bridge.read_u16(symbol.address)
         try:
             party = self.bridge.get_decrypted_player_party()
             self._own_personalities = frozenset(int(mon.get("pid", -1)) for mon in party)
@@ -2485,6 +2842,7 @@ class AresAutonomousOrchestrator:
     def _update_counter_plan(self, objective: str) -> None:
         """Counter types against the remembered roster, and catchable species that carry them."""
         types = {species: self._species_types(species) for species in self.opponents.rosters.get(objective, {})}
+        self._sync_boss_levels()
         counters = self.opponents.counters(objective, types, self.shared.chart)
         if not counters:
             return
@@ -2498,8 +2856,42 @@ class AresAutonomousOrchestrator:
                      threats=self.opponents.threats(objective), catch_targets=targets[:12],
                      roster={str(species): level for species, level in self.opponents.rosters.get(objective, {}).items()})
 
+    def _trainer_ids(self, task: Any) -> frozenset[int]:
+        """Trainer ids the task's own script battles (decomp ``trainerbattle``), empty if none/unknown."""
+        cached = self._objective_trainer_ids.get(task.milestone_id)
+        if cached is None:
+            names: set[str] = set()
+            if str(task.flag_name).startswith("TRAINER_FLAGS_START + "):
+                names.add(str(task.flag_name).split("+", 1)[1].strip())
+            constants: Mapping[str, int] = {}
+            try:
+                names |= script_trainers(self.game, str(task.script))
+                constants = load_map_catalog(self.game).constants
+            except (OSError, ValueError, KeyError):
+                pass
+            cached = frozenset(constants[name] for name in names if name in constants)
+            self._objective_trainer_ids[task.milestone_id] = cached
+        return cached
+
+    def _trainer_name(self, trainer_id: int) -> str:
+        try:
+            constants = load_map_catalog(self.game).constants
+        except (OSError, ValueError, KeyError):
+            return f"TRAINER_{trainer_id}"
+        skipped = ("TRAINER_PIC_", "TRAINER_CLASS_", "TRAINER_TYPE_", "TRAINER_BATTLE_", "TRAINER_FLAGS", "TRAINER_NONE")
+        return next((name for name, value in sorted(constants.items())
+                     if value == trainer_id and name.startswith("TRAINER_") and not name.startswith(skipped)),
+                    f"TRAINER_{trainer_id}")
+
     def _record_defeat(self) -> None:
-        """A whiteout is analysed: unprepared starts ask for a restore, prepared ones for levels."""
+        """A whiteout is analysed: unprepared starts ask for a restore, prepared ones for levels.
+
+        The defeat is booked on the trainer that actually won (gTrainerBattleOpponent_A
+        at battle start): the objective's own fight describes the objective, a
+        different trainer met on the way (the Silph Co. 7F rival while SILPH_GIOVANNI is
+        the objective) is booked on its own milestone or, failing that, on its TRAINER_*
+        name, and leaves the objective's retry level and roster untouched.
+        """
         objective = next((task.milestone_id for task in self.planner.campaign_dag
                           if task.milestone_id not in self.metrics.completed_milestones), "")
         try:
@@ -2510,20 +2902,32 @@ class AresAutonomousOrchestrator:
         if objective:
             task = next((task for task in self.planner.campaign_dag if task.milestone_id == objective), None)
             roster, move_types = self._last_trainer_roster
-            # Only the objective's own fight describes the objective: a wild
-            # whiteout or a trainer met on the way has a different roster.
-            own_fight = (task is not None and bool(self._battle_start.get("trainer")) and
+            fought = self._battle_start.get("trainer_id")
+            fought_id = int(fought) if isinstance(fought, int) else None
+            verdict = attribute_defeat(bool(self._battle_start.get("trainer")), fought_id,
+                                       self._trainer_ids(task) if task is not None else frozenset())
+            booked, owned = objective, True
+            if verdict == "other" and fought_id is not None:
+                owner = next((other for other in self.planner.campaign_dag
+                              if other is not task and fought_id in self._trainer_ids(other)), None)
+                booked, owned = (owner.milestone_id, True) if owner is not None else (self._trainer_name(fought_id), False)
+            elif verdict == "unknown":
+                # Only the objective's own fight describes the objective: a wild
+                # whiteout or a trainer met on the way has a different roster.
+                owned = (task is not None and bool(self._battle_start.get("trainer")) and
                          self._battle_start.get("map") == list(task.map_key))
-            for species, seen_level in (roster.items() if own_fight else ()):
-                self.opponents.observe(objective, species, seen_level)
+            for species, seen_level in (roster.items() if owned else ()):
+                self.opponents.observe(booked, species, seen_level)
                 for move_type in move_types.get(species, ()):
-                    self.opponents.observe(objective, species, seen_level, move_type)
-            self._update_counter_plan(objective)
+                    self.opponents.observe(booked, species, seen_level, move_type)
+            if owned:
+                self._update_counter_plan(booked)
             prepared = bool(self._battle_start.get("prepared", True))
-            self.planner.preparation.record_defeat(objective, level, prepared=prepared)
+            self.planner.preparation.record_defeat(booked, level, prepared=prepared)
             self._directive_signature = ()
             self._lessons_dirty = True
-            self._record("objective_defeat", objective=objective, lead_level=level, prepared=prepared,
+            self._record("objective_defeat", objective=booked, current_objective=objective, attribution=verdict,
+                         fought_trainer=fought_id, lead_level=level, prepared=prepared,
                          lead_hp=self._battle_start.get("lead_hp_fraction"),
                          attack_pp=self._battle_start.get("attack_pp_fraction"),
                          lesson=("restore HP/PP before the retry" if not prepared else
@@ -2968,7 +3372,9 @@ class AresAutonomousOrchestrator:
         self._pending_map = None
         self.metrics.map_transitions += 1
         self._record("map_transition", source=list(self._last_position[:2]), destination=list(position[:2]))
+        previous_map = (self._last_position[0], self._last_position[1])
         self._last_position = position
+        self._note_map_change(previous_map, (position[0], position[1]))
 
     def step_vblank_cycle(self) -> None:
         """Own one VBlank; retry transient decryption without accepting bad data.
@@ -3403,6 +3809,8 @@ class AresAutonomousOrchestrator:
         self._world = ""
         self._gate_relaxed = ""
         self._pending_unlock = None
+        self._door_unlock = None
+        self._door_override = None
         # Transient intent belongs to the abandoned timeline, never to the restored one.
         self._probe_keys = []
         self._route_commitment = None
@@ -3411,6 +3819,7 @@ class AresAutonomousOrchestrator:
         self._party_snapshot = {}
         self._pending_map = None
         self._recent_tiles.clear()
+        self._map_changes.clear()
         self._directive_signature = ()
         self._last_checkpoint_time = time.monotonic()
         self._record("checkpoint_restored", path=str(directory))
